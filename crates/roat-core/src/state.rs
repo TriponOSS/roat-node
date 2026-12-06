@@ -1,0 +1,544 @@
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet};
+use xsro_rs::{EnvelopeV3, RecipientPublic, SignerPublic};
+
+use crate::identity::{now_ms, ContactCard};
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Contact {
+    pub userid: String,
+    pub name: String,
+    pub recipient_public: RecipientPublic,
+    pub signer_public: SignerPublic,
+}
+
+impl Contact {
+    pub fn from_card(card: ContactCard, petname: String) -> Self {
+        Self {
+            userid: card.userid,
+            name: if petname.is_empty() {
+                card.name.unwrap_or_default()
+            } else {
+                petname
+            },
+            recipient_public: card.recipient_public,
+            signer_public: card.signer_public,
+        }
+    }
+    pub fn recipient_key_id(&self) -> String {
+        self.recipient_public.key_id()
+    }
+    pub fn sender_key_id(&self) -> String {
+        self.signer_public.key_id()
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct GroupMember {
+    pub userid: String,
+    pub recipient_public: RecipientPublic,
+    pub signer_public: SignerPublic,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct GroupDescriptor {
+    pub group_id: String,
+    pub name: String,
+    pub owner_userid: String,
+    pub owner_signer_public: SignerPublic,
+    pub revision: u64,
+    pub created_ms: u64,
+    pub members: Vec<GroupMember>,
+    #[serde(default)]
+    pub sig_ed_b64: String,
+    #[serde(default)]
+    pub sig_pq_b64: String,
+}
+
+impl GroupDescriptor {
+    pub fn signing_bytes(&self) -> Vec<u8> {
+        let mut clone = self.clone();
+        clone.sig_ed_b64 = String::new();
+        clone.sig_pq_b64 = String::new();
+        serde_json::to_vec(&clone).expect("descriptor json")
+    }
+    pub fn member(&self, userid: &str) -> Option<&GroupMember> {
+        self.members.iter().find(|m| m.userid == userid)
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct GroupState {
+    pub descriptor: GroupDescriptor,
+    pub accepted: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct FileData {
+    pub name: String,
+    pub mime: String,
+    pub size: u64,
+    pub data_b64: String,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct HistoryMsg {
+    pub id: String,
+    pub dir: String, // "in" | "out" | "sys"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_userid: Option<String>,
+    pub ts: u64,
+    pub body: String,
+    #[serde(default)]
+    pub delivered: bool,
+    #[serde(default)]
+    pub sent: bool,
+    #[serde(default)]
+    pub read: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_body: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forward_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<FileData>,
+    #[serde(default)]
+    pub reactions: BTreeMap<String, String>,
+    #[serde(default)]
+    pub edited: bool,
+    #[serde(default)]
+    pub deleted: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct OutboxEntry {
+    pub id: String,
+    pub to_userid: String,
+    pub envelope: EnvelopeV3,
+    #[serde(default)]
+    pub attempts: u32,
+    /// History message id to mark delivered once the relay accepts this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_id: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct AppState {
+    pub version: u32,
+    #[serde(default)]
+    pub identity_entropy_b64: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub contacts: BTreeMap<String, Contact>,
+    #[serde(default)]
+    pub groups: BTreeMap<String, GroupState>,
+    #[serde(default)]
+    pub history: BTreeMap<String, Vec<HistoryMsg>>,
+    #[serde(default)]
+    pub outbox: Vec<OutboxEntry>,
+    #[serde(default)]
+    pub claimed: Vec<String>,
+    #[serde(default)]
+    pub pinned: Vec<String>,
+    #[serde(default)]
+    pub archived: Vec<String>,
+    /// Optional client-side PIN lock (UI gate only; identity still sealed
+    /// by seed/device keys underneath).
+    #[serde(default)]
+    pub lock_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock_pin_hash: Option<String>,
+    /// Auto-lock after this many seconds of inactivity (0 = never).
+    #[serde(default)]
+    pub lock_timeout_sec: u64,
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            identity_entropy_b64: String::new(),
+            display_name: String::new(),
+            contacts: BTreeMap::new(),
+            groups: BTreeMap::new(),
+            history: BTreeMap::new(),
+            outbox: Vec::new(),
+            claimed: Vec::new(),
+            pinned: Vec::new(),
+            archived: Vec::new(),
+            lock_enabled: false,
+            lock_pin_hash: None,
+            lock_timeout_sec: 0,
+        }
+    }
+}
+
+impl AppState {
+    pub fn contact_by_sender_key_id(&self, sender_key_id: &str) -> Option<&Contact> {
+        self.contacts.values().find(|c| c.sender_key_id() == sender_key_id)
+    }
+    pub fn push_history(&mut self, conv: &str, msg: HistoryMsg) {
+        let v = self.history.entry(conv.to_string()).or_default();
+        v.push(msg);
+        const MAX_PER_CONV: usize = 2000;
+        if v.len() > MAX_PER_CONV {
+            let drop_n = v.len() - MAX_PER_CONV;
+            v.drain(..drop_n);
+        }
+    }
+    pub fn claimed_set(&self) -> HashSet<String> {
+        self.claimed.iter().cloned().collect()
+    }
+    pub fn sync_claimed(&mut self, set: &HashSet<String>) {
+        self.claimed = set.iter().cloned().collect();
+    }
+}
+
+pub fn new_local_id() -> String {
+    let mut b = [0u8; 16];
+    getrandom::fill(&mut b).expect("getrandom");
+    xsro_rs::b64u_encode(&b)
+}
+
+pub fn now_created_ms() -> u64 {
+    now_ms()
+}
+
+// ---- sealed state file: Argon2id + XChaCha20-Poly1305 ----
+
+#[derive(Serialize, Deserialize)]
+struct SealedFile {
+    v: u32,
+    salt_b64: String,
+    nonce_b64: String,
+    data_b64: String,
+    /// "passphrase" (user password) or "auto" (random device key file).
+    /// Stored in plaintext like salt/nonce; it only selects the unlock path.
+    #[serde(default = "default_seal_mode")]
+    mode: String,
+}
+
+fn default_seal_mode() -> String {
+    "passphrase".to_string()
+}
+
+fn seal_key(password: &str, salt: &[u8]) -> Result<[u8; 32], String> {
+    use argon2::password_hash::SaltString;
+    use argon2::{Argon2, PasswordHasher};
+    let salt_str = SaltString::encode_b64(salt).map_err(|e| e.to_string())?;
+    let hash = Argon2::default()
+        .hash_password(password.as_bytes(), &salt_str)
+        .map_err(|e| e.to_string())?;
+    let output = hash.hash.expect("argon2 output");
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&output.as_bytes()[..32]);
+    Ok(key)
+}
+
+pub fn save_sealed(path: &str, password: &str, state: &AppState) -> Result<(), String> {
+    save_sealed_mode(path, password, state, "passphrase")
+}
+
+pub fn derive_seal_key(password: &str, salt: &[u8]) -> Result<[u8; 32], String> {
+    seal_key(password, salt)
+}
+
+/// Seed mode: the seal key derives directly from the BIP39 entropy via
+/// HKDF. The phrase is a 256-bit secret, so no password stretching is
+/// needed; whoever has the phrase holds the identity by design.
+pub fn derive_seal_key_from_entropy(entropy: &[u8], salt: &[u8]) -> Result<[u8; 32], String> {
+    let hk = hkdf::Hkdf::<sha2::Sha256>::new(Some(salt), entropy);
+    let mut key = [0u8; 32];
+    hk.expand(b"roat/seal-key-v1", &mut key)
+        .map_err(|e| e.to_string())?;
+    Ok(key)
+}
+
+fn write_sealed_file(
+    path: &str,
+    key: &[u8; 32],
+    salt: &[u8],
+    state: &AppState,
+    mode: &str,
+) -> Result<(), String> {
+    use chacha20poly1305::aead::{Aead, KeyInit};
+    use chacha20poly1305::XChaCha20Poly1305;
+    if let Some(parent) = std::path::Path::new(path).parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let mut nonce = vec![0u8; 24];
+    getrandom::fill(&mut nonce).map_err(|e| e.to_string())?;
+    let plain = serde_json::to_vec(state).map_err(|e| e.to_string())?;
+    let cipher = XChaCha20Poly1305::new(chacha20poly1305::Key::from_slice(key));
+    let data = cipher
+        .encrypt(chacha20poly1305::XNonce::from_slice(&nonce), plain.as_slice())
+        .map_err(|e| e.to_string())?;
+    let file = SealedFile {
+        v: 1,
+        salt_b64: xsro_rs::b64u_encode(salt),
+        nonce_b64: xsro_rs::b64u_encode(&nonce),
+        data_b64: xsro_rs::b64u_encode(&data),
+        mode: mode.to_string(),
+    };
+    let out = serde_json::to_vec(&file).map_err(|e| e.to_string())?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path).map_err(|e| e.to_string())?;
+    use std::io::Write;
+    f.write_all(&out).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn save_sealed_with_key(
+    path: &str,
+    key: &[u8; 32],
+    salt: &[u8],
+    state: &AppState,
+    mode: &str,
+) -> Result<(), String> {
+    write_sealed_file(path, key, salt, state, mode)
+}
+
+pub fn save_sealed_mode(
+    path: &str,
+    password: &str,
+    state: &AppState,
+    mode: &str,
+) -> Result<(), String> {
+    let mut salt = [0u8; 16];
+    getrandom::fill(&mut salt).map_err(|e| e.to_string())?;
+    let key = seal_key(password, &salt)?;
+    write_sealed_file(path, &key, &salt, state, mode)
+}
+
+pub fn load_sealed(path: &str, password: &str) -> Result<AppState, String> {
+    Ok(load_sealed_with_mode(path, password)?.0)
+}
+
+pub fn load_sealed_with_key(
+    path: &str,
+    key: &[u8; 32],
+) -> Result<(AppState, String, Vec<u8>), String> {
+    use chacha20poly1305::aead::{Aead, KeyInit};
+    use chacha20poly1305::XChaCha20Poly1305;
+    let raw = std::fs::read(path).map_err(|e| format!("no saved state: {e}"))?;
+    let file: SealedFile = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+    if file.v != 1 {
+        return Err("unsupported sealed state version".into());
+    }
+    let salt = xsro_rs::b64u_decode_strict(&file.salt_b64).map_err(|e| e.to_string())?;
+    let nonce = xsro_rs::b64u_decode_strict(&file.nonce_b64).map_err(|e| e.to_string())?;
+    let data = xsro_rs::b64u_decode_strict(&file.data_b64).map_err(|e| e.to_string())?;
+    let cipher = XChaCha20Poly1305::new(chacha20poly1305::Key::from_slice(key));
+    let plain = cipher
+        .decrypt(chacha20poly1305::XNonce::from_slice(&nonce), data.as_slice())
+        .map_err(|_| "wrong passphrase".to_string())?;
+    let state: AppState = serde_json::from_slice(&plain).map_err(|e| e.to_string())?;
+    Ok((state, file.mode, salt))
+}
+
+pub fn peek_seal_salt(path: &str) -> Option<Vec<u8>> {
+    let raw = std::fs::read(path).ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+    let s = v.get("salt_b64")?.as_str()?;
+    xsro_rs::b64u_decode_strict(s).ok()
+}
+
+pub fn load_sealed_with_mode(
+    path: &str,
+    password: &str,
+) -> Result<(AppState, String), String> {
+    use chacha20poly1305::aead::{Aead, KeyInit};
+    use chacha20poly1305::XChaCha20Poly1305;
+    let raw = std::fs::read(path).map_err(|e| format!("no saved state: {e}"))?;
+    let file: SealedFile = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+    if file.v != 1 {
+        return Err("unsupported sealed state version".into());
+    }
+    let salt = xsro_rs::b64u_decode_strict(&file.salt_b64).map_err(|e| e.to_string())?;
+    let nonce = xsro_rs::b64u_decode_strict(&file.nonce_b64).map_err(|e| e.to_string())?;
+    let data = xsro_rs::b64u_decode_strict(&file.data_b64).map_err(|e| e.to_string())?;
+    let key = seal_key(password, &salt)?;
+    let cipher = XChaCha20Poly1305::new(chacha20poly1305::Key::from_slice(&key));
+    let plain = cipher
+        .decrypt(chacha20poly1305::XNonce::from_slice(&nonce), data.as_slice())
+        .map_err(|_| "wrong passphrase".to_string())?;
+    let state: AppState = serde_json::from_slice(&plain).map_err(|e| e.to_string())?;
+    Ok((state, file.mode))
+}
+
+// ---- v2 sealed format: random state key wrapped by seed + device key ----
+
+#[derive(Serialize, Deserialize)]
+struct SealedFileV2 {
+    v: u32,
+    mode: String,
+    salt_b64: String,
+    wrap_seed_nonce_b64: String,
+    wrap_seed_data_b64: String,
+    wrap_dev_nonce_b64: String,
+    wrap_dev_data_b64: String,
+    nonce_b64: String,
+    data_b64: String,
+}
+
+fn hkdf32(ikm: &[u8], salt: &[u8], info: &[u8]) -> [u8; 32] {
+    let hk = hkdf::Hkdf::<sha2::Sha256>::new(Some(salt), ikm);
+    let mut out = [0u8; 32];
+    hk.expand(info, &mut out).expect("hkdf len");
+    out
+}
+
+fn xenc(key: &[u8; 32], plain: &[u8]) -> Result<(Vec<u8>, Vec<u8>), String> {
+    use chacha20poly1305::aead::{Aead, KeyInit};
+    use chacha20poly1305::XChaCha20Poly1305;
+    let mut nonce = vec![0u8; 24];
+    getrandom::fill(&mut nonce).map_err(|e| e.to_string())?;
+    let cipher = XChaCha20Poly1305::new(chacha20poly1305::Key::from_slice(key));
+    let data = cipher
+        .encrypt(chacha20poly1305::XNonce::from_slice(&nonce), plain)
+        .map_err(|e| e.to_string())?;
+    Ok((nonce, data))
+}
+
+fn xdec(key: &[u8; 32], nonce: &[u8], data: &[u8]) -> Result<Vec<u8>, String> {
+    use chacha20poly1305::aead::{Aead, KeyInit};
+    use chacha20poly1305::XChaCha20Poly1305;
+    let cipher = XChaCha20Poly1305::new(chacha20poly1305::Key::from_slice(key));
+    cipher
+        .decrypt(chacha20poly1305::XNonce::from_slice(nonce), data)
+        .map_err(|_| "wrong recovery phrase".to_string())
+}
+
+fn write_json_file(path: &str, value: &impl Serialize) -> Result<(), String> {
+    if let Some(parent) = std::path::Path::new(path).parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let out = serde_json::to_vec(value).map_err(|e| e.to_string())?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    use std::io::Write;
+    let mut f = opts.open(path).map_err(|e| e.to_string())?;
+    f.write_all(&out).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn save_sealed_v2(
+    path: &str,
+    state_key: &[u8; 32],
+    entropy: &[u8],
+    device_key: &[u8; 32],
+    state: &AppState,
+) -> Result<(), String> {
+    let mut salt = [0u8; 16];
+    getrandom::fill(&mut salt).map_err(|e| e.to_string())?;
+    let seed_wrap_key = hkdf32(entropy, &salt, b"roat/seal-key-v1");
+    let dev_wrap_key = hkdf32(device_key, &salt, b"roat/device-wrap-v1");
+    let (wsn, wsd) = xenc(&seed_wrap_key, state_key)?;
+    let (wdn, wdd) = xenc(&dev_wrap_key, state_key)?;
+    let (nonce, data) = xenc(state_key, &serde_json::to_vec(state).map_err(|e| e.to_string())?)?;
+    let file = SealedFileV2 {
+        v: 2,
+        mode: "seed+device".to_string(),
+        salt_b64: xsro_rs::b64u_encode(&salt),
+        wrap_seed_nonce_b64: xsro_rs::b64u_encode(&wsn),
+        wrap_seed_data_b64: xsro_rs::b64u_encode(&wsd),
+        wrap_dev_nonce_b64: xsro_rs::b64u_encode(&wdn),
+        wrap_dev_data_b64: xsro_rs::b64u_encode(&wdd),
+        nonce_b64: xsro_rs::b64u_encode(&nonce),
+        data_b64: xsro_rs::b64u_encode(&data),
+    };
+    write_json_file(path, &file)
+}
+
+fn load_v2_with_wrap(
+    path: &str,
+    wrap_key: &[u8; 32],
+    use_seed_wrap: bool,
+) -> Result<(AppState, [u8; 32]), String> {
+    let raw = std::fs::read(path).map_err(|e| format!("no saved state: {e}"))?;
+    let file: SealedFileV2 = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+    if file.v != 2 {
+        return Err("not a v2 sealed state".into());
+    }
+    let (wn_b64, wd_b64) = if use_seed_wrap {
+        (&file.wrap_seed_nonce_b64, &file.wrap_seed_data_b64)
+    } else {
+        (&file.wrap_dev_nonce_b64, &file.wrap_dev_data_b64)
+    };
+    let wn = xsro_rs::b64u_decode_strict(wn_b64).map_err(|e| e.to_string())?;
+    let wd = xsro_rs::b64u_decode_strict(wd_b64).map_err(|e| e.to_string())?;
+    let state_key_bytes = xdec(wrap_key, &wn, &wd)?;
+    let mut state_key = [0u8; 32];
+    if state_key_bytes.len() != 32 {
+        return Err("corrupt wrapped state key".into());
+    }
+    state_key.copy_from_slice(&state_key_bytes);
+    let nonce = xsro_rs::b64u_decode_strict(&file.nonce_b64).map_err(|e| e.to_string())?;
+    let data = xsro_rs::b64u_decode_strict(&file.data_b64).map_err(|e| e.to_string())?;
+    let plain = xdec(&state_key, &nonce, &data)?;
+    let state: AppState = serde_json::from_slice(&plain).map_err(|e| e.to_string())?;
+    Ok((state, state_key))
+}
+
+pub fn load_sealed_v2_seed(
+    path: &str,
+    entropy: &[u8],
+) -> Result<(AppState, [u8; 32]), String> {
+    let raw = std::fs::read(path).map_err(|e| format!("no saved state: {e}"))?;
+    let v: serde_json::Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+    let salt = xsro_rs::b64u_decode_strict(v["salt_b64"].as_str().ok_or("corrupt state")?)
+        .map_err(|e| e.to_string())?;
+    let wrap_key = hkdf32(entropy, &salt, b"roat/seal-key-v1");
+    load_v2_with_wrap(path, &wrap_key, true)
+}
+
+pub fn load_sealed_v2_device(
+    path: &str,
+    device_key: &[u8; 32],
+) -> Result<(AppState, [u8; 32]), String> {
+    let raw = std::fs::read(path).map_err(|e| format!("no saved state: {e}"))?;
+    let v: serde_json::Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+    let salt = xsro_rs::b64u_decode_strict(v["salt_b64"].as_str().ok_or("corrupt state")?)
+        .map_err(|e| e.to_string())?;
+    let wrap_key = hkdf32(device_key, &salt, b"roat/device-wrap-v1");
+    load_v2_with_wrap(path, &wrap_key, false)
+}
+
+pub fn create_random_state_key() -> [u8; 32] {
+    let mut k = [0u8; 32];
+    getrandom::fill(&mut k).expect("getrandom");
+    k
+}
+
+pub fn peek_seal_version(path: &str) -> u32 {
+    let Ok(raw) = std::fs::read(path) else { return 0 };
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&raw) else { return 0 };
+    v.get("v").and_then(|x| x.as_u64()).unwrap_or(1) as u32
+}
+
+/// Peek at the auth mode of a sealed file without decrypting it.
+pub fn peek_seal_mode(path: &str) -> String {
+    let Ok(raw) = std::fs::read(path) else { return "passphrase".into() };
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+        return "passphrase".into();
+    };
+    v.get("mode")
+        .and_then(|m| m.as_str())
+        .unwrap_or("passphrase")
+        .to_string()
+}

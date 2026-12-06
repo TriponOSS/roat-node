@@ -1,0 +1,127 @@
+<div align="center">
+
+<img src="assets/logo.svg" alt="roat logo" width="112" />
+
+# roat-node
+
+**Self-hostable relay nodes and hub directory for [roat](https://github.com/TriponOSS/roat).**
+
+Nodes store sealed mailboxes. Hubs list live nodes. Neither can read your messages.
+
+![Rust](https://img.shields.io/badge/rust-1.87%2B-orange) ![Docker](https://img.shields.io/badge/docker-ready-blue) ![License](https://img.shields.io/badge/license-MIT-green)
+
+</div>
+
+---
+
+## Two modes, one binary
+
+| Mode | Command | Job |
+|---|---|---|
+| **Node** | `roat --node` | Mailbox relay. Stores opaque xsro-sealed envelopes per user mailbox, serves them to owners on authenticated poll. |
+| **Hub** | `roat --hub` | Directory only. Nodes register signed descriptors and heartbeat; clients fetch the live list. No mailboxes, no user data. |
+
+```
+   roat app (client)                roat app (client)
+        |  deposit sealed               ^  poll mailbox
+        v                               |
+   +----------+   signed register   +--------+
+   |  Node A  |-------------------->|  Hub   |  checks liveness,
+   | mailbox  |<-- heartbeat ------ |directory|  hands descriptors
+   +----------+                     +--------+
+        ^                               ^
+        |  deposit (2 more replicas)    |  fetch verified list
+   +----------+                         |
+   |  Node B  |-------------------------+
+   +----------+
+```
+
+Messages never flow through the Hub. Clients discover Nodes from Hubs, verify every descriptor signature themselves, pick mailbox replicas by hashing the recipient ID, and deposit directly. The Hub only ever learns node addresses and heartbeats.
+
+## Quick start
+
+### Docker Compose (fastest)
+
+```sh
+git clone https://github.com/TriponOSS/roat-node.git
+cd roat-node
+docker compose up -d --build
+docker logs roat-hub    # note the hub_id fingerprint
+```
+
+Then set `ROAT_HUBS` on the node service to `your-host:4002@<hub_id>` and recreate it. In the roat app: **Settings → Network → Hubs**, paste the same `addr@fingerprint`, save — discovered nodes merge into your relay list automatically.
+
+### Systemd VPS
+
+```sh
+cargo build --release -p roat-node
+sudo scripts/install-node.sh ./target/release/roat 0.0.0.0:4001
+```
+
+This installs `/usr/local/bin/roat`, a `roat` system user, data in `/var/lib/roat-node`, a hardened systemd unit, and a firewall rule if `ufw` is present. For a Hub instead, copy `deploy/roat-hub.service` the same way (port `4002`, data in `/var/lib/roat-hub`).
+
+### Manual run
+
+```sh
+# node (mailbox relay)
+ROAT_BIND=0.0.0.0:4001 ROAT_NODE_DIR=/var/lib/roat-node roat --node
+
+# hub (directory)
+ROAT_BIND=0.0.0.0:4002 ROAT_HUB_DIR=/var/lib/roat-hub roat --hub
+```
+
+Containers without systemd can use the watchdog: `scripts/run-node.sh` restarts the binary whenever it exits.
+
+## Configuration
+
+Node:
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `ROAT_BIND` | `0.0.0.0:4001` | Listen address |
+| `ROAT_NODE_DIR` | `/var/lib/roat-node` | Mailboxes, registry, node identity key |
+| `ROAT_HUBS` | — | Comma separated `addr@fingerprint` hubs to register with |
+| `ROAT_NODE_ADDR` | bind address | Advertised address clients dial (set behind NAT/proxies) |
+| `ROAT_NODE_CAPACITY` | `1000` | Advertised mailbox slots |
+| `ROAT_REGION` | — | Free-form region label shown in directories |
+
+Hub:
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `ROAT_BIND` | `0.0.0.0:4002` | Listen address |
+| `ROAT_HUB_DIR` | `/var/lib/roat-hub` | Registry + hub identity key |
+
+Clients configure hubs the same way in the app (Settings → Network → Hubs). Manual relay addresses keep working exactly as before — hubs are discovery, not a requirement.
+
+## How discovery works
+
+1. A Node generates its identity key once (`node.key` in its data dir) and builds a signed descriptor: addresses, type, capacity, region, protocol version, expiry (24h).
+2. Every 30 seconds it re-registers with each configured Hub. The Hub stores the descriptor only if the signature verifies and the registration is fresh.
+3. Clients fetch the Hub list, verify the Hub's response signature against the pinned fingerprint, then verify every descriptor signature themselves. Expired or heartbeat-stale (>90s) entries are dropped.
+4. Clients merge discovered Nodes with their manual relays and place each recipient's mailbox on up to 3 Nodes chosen deterministically by hashing the recipient ID — no user registry anywhere.
+
+A Hub going down is not an outage: cached signed descriptors serve until expiry, and known Nodes keep working.
+
+## Security notes
+
+- **Nodes cannot read mail.** Mailboxes hold xsro-sealed envelopes (`0600` files indexed by hashed mailbox tokens). Poll/fetch/delete require the mailbox owner's Ed25519 signature.
+- **Hubs cannot forge Nodes.** Every descriptor is signed by the Node's own key; the Hub's key only signs its responses, and clients pin it by fingerprint.
+- **Protect the data directories.** `node.key` and `hub.key` are identities. Anyone holding them can impersonate that node/hub. Back them up with the data dir; losing them means a new node/hub ID.
+- **Transport is plaintext TCP today.** Envelope contents are sealed end-to-end, but connection metadata (who connects, when, how much) is visible on the wire. Run nodes behind VPN/TLS termination for hostile networks until encrypted transport lands.
+- **Abuse limits built in:** frame and envelope size caps, per-mailbox message/byte quotas, per-IP registration rate limits, connection handling per peer. Open public hubs still need operator monitoring.
+
+Data lives in two small directories (`registry.json` + `mailboxes/*.jsonl` on nodes, `hub-registry.json` on hubs). Backup = copy the directory. Migration = copy it to the new host and serve the same address.
+
+## Build from source
+
+```sh
+cargo build --release -p roat-node   # binary: target/release/roat
+cargo test -p roat-core              # hub + relay + sealed-state tests
+```
+
+This repo is the slim deployment tree of the main [roat app repo](https://github.com/TriponOSS/roat): same `roat-core` and `xsro-rs` crates, no GUI/Tauri dependencies, so builds stay small and fast on cheap VPSs. The desktop app (including `--node`/`--hub` modes) lives in the app repo.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

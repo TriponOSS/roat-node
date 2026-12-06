@@ -1,0 +1,13 @@
+[package]
+name = "roat-node"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+roat-core = { path = "../crates/roat-core" }
+tokio = { version = "1", features = ["full"] }
+
+[[bin]]
+name = "roat"
+path = "src/main.rs"

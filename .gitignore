@@ -1,0 +1,8 @@
+target/
+roat-node-data/
+roat-hub-data/
+*.log
+*.sealed
+device.key
+node.key
+hub.key

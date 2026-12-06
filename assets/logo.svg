@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <!-- flat 2D paper boat, red on transparent -->
+  <!-- back sail (right, light red) -->
+  <polygon points="256,124 366,316 256,316" fill="#ff6b6b"/>
+  <!-- front sail (left, red) -->
+  <polygon points="256,100 256,316 152,316" fill="#e03131"/>
+  <!-- hull -->
+  <polygon points="104,324 408,324 338,402 256,424 174,402" fill="#c92a2a"/>
+  <!-- hull shade (right fold) -->
+  <polygon points="256,324 408,324 338,402 256,424" fill="#fa5252"/>
+  <!-- waves -->
+  <path d="M108 452 q36 -22 72 0 t72 0 t72 0 t72 0" fill="none" stroke="#ff6b6b" stroke-width="11" stroke-linecap="round"/>
+  <path d="M156 480 q36 -20 72 0 t72 0 t72 0" fill="none" stroke="#e03131" stroke-width="10" stroke-linecap="round" opacity="0.55"/>
+</svg>

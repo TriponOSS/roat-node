@@ -1,0 +1,21 @@
+[Unit]
+Description=roat relay node
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=roat
+Environment=ROAT_BIND=0.0.0.0:4001
+Environment=ROAT_NODE_DIR=/var/lib/roat-node
+ExecStart=/usr/local/bin/roat --node
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/roat-node
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,21 @@
+[Unit]
+Description=roat hub (node directory)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=roat
+Environment=ROAT_BIND=0.0.0.0:4002
+Environment=ROAT_HUB_DIR=/var/lib/roat-hub
+ExecStart=/usr/local/bin/roat --hub
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/roat-hub
+
+[Install]
+WantedBy=multi-user.target
