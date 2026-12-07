@@ -5,6 +5,7 @@ members = ["crates/xsro-rs", "crates/roat-core", "node"]
 [workspace.package]
 edition = "2021"
 license = "MIT"
+rust-version = "1.87"
 version = "0.1.0"
 
 [profile.release]

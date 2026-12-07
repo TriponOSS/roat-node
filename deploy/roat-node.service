@@ -11,6 +11,11 @@ Environment=ROAT_NODE_DIR=/var/lib/roat-node
 ExecStart=/usr/local/bin/roat --node
 Restart=always
 RestartSec=5
+MemoryMax=512M
+CPUQuota=80%
+SystemCallFilter=@system-service
+CapabilityBoundingSet=
+PrivateDevices=true
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict

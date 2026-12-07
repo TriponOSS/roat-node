@@ -67,7 +67,11 @@ pub fn b64u_encode(data: &[u8]) -> String {
 }
 
 pub fn b64u_decode_strict(s: &str) -> Result<Vec<u8>> {
-    if s.len() % 4 == 1 || !s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+    if s.len() % 4 == 1
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
         return Err(Error::InvalidEnvelope);
     }
     let v = URL_SAFE_NO_PAD
@@ -226,7 +230,11 @@ impl SignerSecret {
     pub fn public(&self) -> SignerPublic {
         self.pub_cache
             .get_or_init(|| {
-                let ed_arr: [u8; 32] = self.ed25519_seed.as_slice().try_into().expect("ed seed len");
+                let ed_arr: [u8; 32] = self
+                    .ed25519_seed
+                    .as_slice()
+                    .try_into()
+                    .expect("ed seed len");
                 let ed = EdSigningKey::from_bytes(&ed_arr);
                 use ml_dsa::{KeyExport as _, Keypair as _};
                 let pq_pub = self.pq_key().verifying_key().to_bytes();
@@ -464,7 +472,13 @@ fn seal_with(ctx: &HpkeContext, aad: &[u8], plaintext: &[u8]) -> Vec<u8> {
     let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&ctx.key));
     let nonce = aes_gcm::aead::generic_array::GenericArray::clone_from_slice(&ctx.base_nonce);
     cipher
-        .encrypt(&nonce, Payload { msg: plaintext, aad })
+        .encrypt(
+            &nonce,
+            Payload {
+                msg: plaintext,
+                aad,
+            },
+        )
         .expect("aes-gcm encrypt")
 }
 
@@ -475,7 +489,13 @@ fn open_with(ctx: &HpkeContext, aad: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>
     let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&ctx.key));
     let nonce = aes_gcm::aead::generic_array::GenericArray::clone_from_slice(&ctx.base_nonce);
     cipher
-        .decrypt(&nonce, Payload { msg: ciphertext, aad })
+        .decrypt(
+            &nonce,
+            Payload {
+                msg: ciphertext,
+                aad,
+            },
+        )
         .map_err(|_| Error::InvalidEnvelope)
 }
 
@@ -508,7 +528,9 @@ pub struct MemoryReplayStore {
 }
 impl MemoryReplayStore {
     pub fn new() -> Self {
-        Self { seen: Default::default() }
+        Self {
+            seen: Default::default(),
+        }
     }
 }
 impl ReplayStore for MemoryReplayStore {
@@ -520,7 +542,11 @@ impl ReplayStore for MemoryReplayStore {
 pub fn sign_bytes(secret: &SignerSecret, data: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
     use ml_dsa::Signer as _;
     let ed = EdSigningKey::from_bytes(
-        secret.ed25519_seed.as_slice().try_into().map_err(|_| Error::InvalidKey)?,
+        secret
+            .ed25519_seed
+            .as_slice()
+            .try_into()
+            .map_err(|_| Error::InvalidKey)?,
     );
     let ed_sig = ed25519_dalek::Signer::sign(&ed, data).to_bytes().to_vec();
     let pq_sig = secret.pq_key().sign(data);
@@ -534,23 +560,30 @@ pub fn verify_bytes(
     pq_sig: &[u8],
 ) -> Result<()> {
     let ed_pub = ed25519_dalek::VerifyingKey::from_bytes(
-        public.ed25519.as_slice().try_into().map_err(|_| Error::InvalidKey)?,
+        public
+            .ed25519
+            .as_slice()
+            .try_into()
+            .map_err(|_| Error::InvalidKey)?,
     )
     .map_err(|_| Error::InvalidKey)?;
     let ed = EdSignature::from_bytes(ed_sig.try_into().map_err(|_| Error::InvalidEnvelope)?);
-    ed_pub.verify(data, &ed).map_err(|_| Error::InvalidEnvelope)?;
+    ed_pub
+        .verify(data, &ed)
+        .map_err(|_| Error::InvalidEnvelope)?;
     let pq_enc: ml_dsa::EncodedVerifyingKey<MlDsa87> = public
         .mldsa87
         .as_slice()
         .try_into()
         .map_err(|_| Error::InvalidKey)?;
     let pq_pub = ml_dsa::VerifyingKey::<MlDsa87>::decode(&pq_enc);
-    let pq_sig_enc: ml_dsa::EncodedSignature<MlDsa87> = pq_sig
-        .try_into()
-        .map_err(|_| Error::InvalidEnvelope)?;
+    let pq_sig_enc: ml_dsa::EncodedSignature<MlDsa87> =
+        pq_sig.try_into().map_err(|_| Error::InvalidEnvelope)?;
     let pq = PqSignature::<MlDsa87>::decode(&pq_sig_enc).ok_or(Error::InvalidEnvelope)?;
     use ml_dsa::Verifier as _;
-    pq_pub.verify(data, &pq).map_err(|_| Error::InvalidEnvelope)?;
+    pq_pub
+        .verify(data, &pq)
+        .map_err(|_| Error::InvalidEnvelope)?;
     Ok(())
 }
 

@@ -1,6 +1,6 @@
 use roat_core::state::{
-    derive_seal_key, load_sealed_with_key, load_sealed_with_mode, peek_seal_mode,
-    peek_seal_salt, save_sealed_mode, save_sealed_with_key, AppState,
+    derive_seal_key, load_sealed_with_key, load_sealed_with_mode, peek_seal_mode, peek_seal_salt,
+    save_sealed_mode, save_sealed_with_key, AppState,
 };
 
 #[test]
@@ -9,8 +9,10 @@ fn sealed_modes_roundtrip() {
         .join(format!("roat-sealed-test-{}.sealed", std::process::id()))
         .to_string_lossy()
         .to_string();
-    let mut state = AppState::default();
-    state.display_name = "Speedy".into();
+    let state = AppState {
+        display_name: "Speedy".into(),
+        ..AppState::default()
+    };
 
     // passphrase mode roundtrip + wrong password rejected
     save_sealed_mode(&path, "correct horse", &state, "passphrase").unwrap();
@@ -45,7 +47,8 @@ fn sealed_modes_roundtrip() {
     let (loaded4, mode4, _s4) = load_sealed_with_key(&path, &seed_key).unwrap();
     assert_eq!(mode4, "seed");
     assert_eq!(loaded4.display_name, "Speedy");
-    let wrong_key = roat_core::state::derive_seal_key_from_entropy(&[43u8; 32], &seed_salt).unwrap();
+    let wrong_key =
+        roat_core::state::derive_seal_key_from_entropy(&[43u8; 32], &seed_salt).unwrap();
     assert!(load_sealed_with_key(&path, &wrong_key).is_err());
 
     // v2: state key wrapped by seed entropy and by device key (auto-unlock)

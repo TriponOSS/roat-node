@@ -11,6 +11,11 @@ Environment=ROAT_HUB_DIR=/var/lib/roat-hub
 ExecStart=/usr/local/bin/roat --hub
 Restart=always
 RestartSec=5
+MemoryMax=512M
+CPUQuota=80%
+SystemCallFilter=@system-service
+CapabilityBoundingSet=
+PrivateDevices=true
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict

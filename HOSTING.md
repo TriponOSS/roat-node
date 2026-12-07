@@ -100,7 +100,9 @@ pubkey) and `mailboxes/*.jsonl` (sealed envelopes). Back it up as-is.
 Deleting `registry.json` only forces clients to re-register; deleting
 mailboxes loses undelivered mail (senders retry from their outbox, but
 pure mailbox loss means resend). Moving a node = copy the data dir to the
-new host, serve the same address, done. There are no secrets in it.
+new host, serve the same address, done. Exception: in hub-registration
+mode the dir also holds `node.key` (0600) — the node's raw signing key.
+Treat it as a secret: back it up privately and never publish the dir.
 
 ## Updating
 
@@ -136,7 +138,7 @@ Or with systemd: `deploy/roat-hub.service` (copy to
 `/etc/systemd/system/`, adjust `User=`/dirs, `systemctl enable --now roat-hub`).
 The Hub needs its own reachable port (forward it like the node port).
 
-Tell a Node to register with Hubs (30s heartbeat re-register):
+Tell a Node to register with Hubs (registers once, then 30s heartbeat):
 
 ```sh
 ROAT_HUBS="hub.example:4002@<hub fingerprint>" \

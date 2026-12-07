@@ -1,18 +1,4 @@
 services:
-  roat-hub:
-    build: .
-    image: roat-node:latest
-    container_name: roat-hub
-    restart: unless-stopped
-    command: ["--hub"]
-    ports:
-      - "4002:4002"
-    environment:
-      ROAT_BIND: "0.0.0.0:4002"
-      ROAT_HUB_DIR: "/var/lib/roat-hub"
-    volumes:
-      - roat-hub-data:/var/lib/roat-hub
-
   roat-node:
     build: .
     image: roat-node:latest
@@ -23,15 +9,17 @@ services:
     environment:
       ROAT_BIND: "0.0.0.0:4001"
       ROAT_NODE_DIR: "/var/lib/roat-node"
-      # After the hub first starts, copy its hub_id fingerprint from
-      # `docker logs roat-hub` and set e.g.:
-      # ROAT_HUBS: "hub-host:4002@<fingerprint>"
-      ROAT_HUBS: ""
     volumes:
       - roat-node-data:/var/lib/roat-node
-    depends_on:
-      - roat-hub
+    mem_limit: 512m
+    cap_drop:
+      - ALL
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    tmpfs:
+      - /tmp
 
 volumes:
   roat-node-data:
-  roat-hub-data:

@@ -47,8 +47,12 @@ async fn hub_register_heartbeat_list_and_tamper_rejection() {
     assert_eq!(list[0].descriptor.node_type, "node");
 
     // heartbeat: wrong seed rejected, right seed accepted
-    assert!(heartbeat_node(&hub, &rec.descriptor.node_id, &[8u8; 32]).await.is_err());
-    heartbeat_node(&hub, &rec.descriptor.node_id, &node_seed).await.unwrap();
+    assert!(heartbeat_node(&hub, &rec.descriptor.node_id, &[8u8; 32])
+        .await
+        .is_err());
+    heartbeat_node(&hub, &rec.descriptor.node_id, &node_seed)
+        .await
+        .unwrap();
 
     // wrong hub fingerprint rejected
     let wrong_hub = HubConfig {

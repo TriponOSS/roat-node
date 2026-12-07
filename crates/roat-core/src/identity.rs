@@ -44,6 +44,9 @@ pub struct ContactCard {
     pub name: Option<String>,
     pub recipient_public: RecipientPublic,
     pub signer_public: SignerPublic,
+    /// Optional small profile picture (JPEG, base64url), shared with the card.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pic_b64: String,
 }
 
 pub struct Identity {
@@ -56,8 +59,22 @@ pub struct Identity {
 
 impl Clone for Identity {
     fn clone(&self) -> Self {
+        // Entropy is validated to 32 bytes at construction, so re-derivation
+        // cannot fail through the public API; keep a debug assertion rather
+        // than a silent fallback identity.
+        debug_assert_eq!(self.entropy.len(), 32, "identity entropy invariant");
         Self::from_entropy(&self.entropy).expect("identity re-derive")
     }
+}
+
+fn userid_from_digest(digest: &[u8]) -> String {
+    let mut c = Sha256::new();
+    c.update(b"roat-userid-checksum-v1");
+    c.update(digest);
+    let sum = c.finalize();
+    let mut payload = digest.to_vec();
+    payload.extend_from_slice(&sum[..2]);
+    format!("roat1{}", base32_lower(&payload))
 }
 
 pub fn derive_userid(signer_pub: &SignerPublic, recip_pub: &RecipientPublic) -> String {
@@ -67,14 +84,29 @@ pub fn derive_userid(signer_pub: &SignerPublic, recip_pub: &RecipientPublic) -> 
     h.update(&signer_pub.mldsa87);
     h.update(&recip_pub.x25519);
     h.update(&recip_pub.mlkem_ek);
-    let digest = h.finalize();
-    let mut c = Sha256::new();
-    c.update(b"roat-userid-checksum-v1");
-    c.update(&digest);
-    let sum = c.finalize();
-    let mut payload = digest.to_vec();
-    payload.extend_from_slice(&sum[..2]);
-    format!("roat1{}", base32_lower(&payload))
+    userid_from_digest(&h.finalize())
+}
+
+/// Signer-only userid used ONLY for relay mailbox binding: the same
+/// two-stage formula as `derive_userid`, hashing just the signer parts
+/// (`"roat-userid-v1" || ed25519 || mldsa87`, then the checksum stage).
+/// The relay cannot see recipient keys, so this is the userid form it can
+/// verify from (ed, pq) pubkeys alone. The CF relay must implement the
+/// identical formula. Note this is NOT the contact-card userid.
+pub fn derive_userid_from_signer(ed25519: &[u8], mldsa87: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(b"roat-userid-v1");
+    h.update(ed25519);
+    h.update(mldsa87);
+    userid_from_digest(&h.finalize())
+}
+
+/// Mailbox token for a signer public key bundle (deposit placement).
+pub fn signer_mailbox_token(signer_pub: &SignerPublic) -> String {
+    mailbox_token(&derive_userid_from_signer(
+        &signer_pub.ed25519,
+        &signer_pub.mldsa87,
+    ))
 }
 
 pub fn mailbox_token(userid: &str) -> String {
@@ -88,6 +120,7 @@ pub fn hex_lower(data: &[u8]) -> String {
     data.iter().map(|b| format!("{:02x}", b)).collect()
 }
 
+#[allow(clippy::type_complexity)]
 fn derive_seeds(entropy: &[u8]) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>)> {
     let mut x = vec![0u8; 32];
     let mut mlkem = vec![0u8; 64];
@@ -109,7 +142,9 @@ impl Identity {
         let recipient = xsro_rs::recipient_from_seeds(&xs, &ms).map_err(|e| e.to_string())?;
         let signer = xsro_rs::signer_from_seeds(&es, &pqs).map_err(|e| e.to_string())?;
         let userid = derive_userid(&signer.public, &recipient.public);
-        let token = mailbox_token(&userid);
+        // Mailbox token derives from the signer-only userid (relay-verifiable
+        // binding); senders compute the same from a contact card's signer key.
+        let token = signer_mailbox_token(&signer.public);
         Ok(Self {
             entropy: entropy.to_vec(),
             recipient,
@@ -156,6 +191,7 @@ impl Identity {
             name,
             recipient_public: self.recipient.public.clone(),
             signer_public: self.signer.public.clone(),
+            pic_b64: String::new(),
         }
     }
 
@@ -165,8 +201,14 @@ impl Identity {
     }
 
     pub fn decode_card(encoded: &str) -> Result<ContactCard> {
+        if encoded.len() > 1024 * 1024 {
+            return Err("contact card too large".into());
+        }
         let raw = b64u_decode_strict(encoded.trim()).map_err(|e| e.to_string())?;
         let card: ContactCard = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+        if card.pic_b64.len() > 700_000 {
+            return Err("contact card picture too large".into());
+        }
         let expect = derive_userid(&card.signer_public, &card.recipient_public);
         if expect != card.userid {
             return Err("card userid does not match keys".into());
@@ -174,15 +216,40 @@ impl Identity {
         Ok(card)
     }
 
-    // Ed25519-only signature (mailbox auth) using signer seed.
-    pub fn ed_sign(&self, msg: &[u8]) -> Vec<u8> {
+    pub fn try_ed_sign(&self, msg: &[u8]) -> Result<Vec<u8>> {
         use ed25519_dalek::{Signer as _, SigningKey};
-        let seed: [u8; 32] = self.signer.secret.ed25519_seed.as_slice().try_into().unwrap();
-        SigningKey::from_bytes(&seed).sign(msg).to_bytes().to_vec()
+        let seed: [u8; 32] = self
+            .signer
+            .secret
+            .ed25519_seed
+            .as_slice()
+            .try_into()
+            .map_err(|_| "corrupt signer seed".to_string())?;
+        Ok(SigningKey::from_bytes(&seed).sign(msg).to_bytes().to_vec())
+    }
+
+    // Ed25519-only signature (mailbox auth) using signer seed. The seed is
+    // 32 bytes by construction (signer_from_seeds); see try_ed_sign.
+    pub fn ed_sign(&self, msg: &[u8]) -> Vec<u8> {
+        debug_assert_eq!(
+            self.signer.secret.ed25519_seed.len(),
+            32,
+            "signer seed invariant"
+        );
+        self.try_ed_sign(msg).expect("signer seed length invariant")
     }
 
     pub fn ed_public_b64(&self) -> String {
         b64u_encode(&self.signer.public.ed25519)
+    }
+
+    /// Signer-derived userid sent in relay Register (see derive_userid_from_signer).
+    pub fn signer_userid(&self) -> String {
+        derive_userid_from_signer(&self.signer.public.ed25519, &self.signer.public.mldsa87)
+    }
+
+    pub fn pq_public_b64(&self) -> String {
+        b64u_encode(&self.signer.public.mldsa87)
     }
 }
 
