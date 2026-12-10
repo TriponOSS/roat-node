@@ -72,6 +72,32 @@ ROAT_BIND=0.0.0.0:4002 ROAT_HUB_DIR=/var/lib/roat-hub roat --hub
 
 Containers without systemd can use the watchdog: `scripts/run-node.sh` restarts the binary whenever it exits.
 
+### Auto-updates (systemd installs)
+
+`install-node.sh` also installs `roat-node-update.sh` and enables the
+`roat-node-update.timer` (daily, randomized). Each run pulls the latest
+**published** [TriponOSS/roat](https://github.com/TriponOSS/roat) release,
+extracts the bare binary from the Linux AppImage, smoke-tests it on a
+scratch port, swaps it in atomically (previous binary kept as
+`roat.bak.<version>`), restarts the node, and rolls back if the health
+check fails. Identical binaries are a no-op (SHA-256 compared).
+
+Rollout gate: draft releases don't update anyone — publishing the draft
+in the GitHub UI is the approval step.
+
+```sh
+sudo roat-node-update.sh --check   # latest vs installed, changes nothing
+sudo roat-node-update.sh           # update now
+sudo systemctl disable --now roat-node-update.timer   # opt out
+journalctl -u roat-node-update -f  # update logs
+```
+
+Docker Compose installs aren't covered by the timer (no systemd inside
+the container): update with `git pull && docker compose up -d --build`,
+or run `scripts/update-node.sh` on the host with
+`ROAT_LOCAL_APPIMAGE` pointing at a downloaded AppImage and
+`ROAT_SKIP_RESTART=1`, then recreate the container.
+
 ## Configuration
 
 Node:
@@ -121,6 +147,8 @@ cargo test -p roat-core              # hub + relay + sealed-state tests
 ```
 
 This repo is the slim deployment tree of the main [roat app repo](https://github.com/TriponOSS/roat): same `roat-core` and `xsro-rs` crates, no GUI/Tauri dependencies, so builds stay small and fast on cheap VPSs. The desktop app (including `--node`/`--hub` modes) lives in the app repo.
+
+> **Core-copy contract:** `crates/roat-core/src` and `crates/xsro-rs/src` here are mirrors of the app repo's same files. The wire format (envelopes, descriptors, invite kinds) is a shared contract — clients and nodes must stay interoperable. Sync deliberately, file by file, and rebuild after syncing; run `scripts/check-node-core-sync.sh` in the app repo to detect drift. Known drift is tracked there, never silent.
 
 ## License
 
