@@ -133,6 +133,9 @@ pub struct HistoryMsg {
     /// User IDs who have read this (outgoing) message, from sealed receipts.
     #[serde(default)]
     pub read_by: Vec<String>,
+    /// Local-only star (saved message). Never sent over the wire.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub starred: bool,
 }
 
 /// An inbound friend request: the sender's full contact card, received in a
@@ -162,38 +165,65 @@ pub struct OutboxEntry {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-pub struct RackGroupRef {
+pub struct ServerGroupRef {
     pub group_id: String,
     pub name: String,
+    /// Optional sidebar category header inside the server ("" = uncategorized).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub category: String,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-pub struct RackDescriptor {
-    pub rack_id: String,
+pub struct ServerDescriptor {
+    /// Wire name stays "rack_id": descriptors are owner-signed over their
+    /// JSON bytes, so renaming the key would break verification of every
+    /// descriptor minted by older clients.
+    #[serde(rename = "rack_id")]
+    pub server_id: String,
     pub name: String,
     pub owner_userid: String,
     pub owner_signer_public: SignerPublic,
     pub revision: u64,
     pub created_ms: u64,
     pub members: Vec<GroupMember>,
-    pub groups: Vec<RackGroupRef>,
+    pub groups: Vec<ServerGroupRef>,
+    /// Server picture (JPEG, base64url). Excluded from signed bytes (like
+    /// member pics) so older clients still verify; only the owner-bound
+    /// envelope sender can set it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pic_b64: String,
+    /// Server description. Also excluded from signed bytes for old-client
+    /// verification; owner-bound sender only.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    /// Channel opened when the server header is clicked ("" = none).
+    /// Unsigned like pic/description for old-client verification.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub default_group_id: String,
     #[serde(default)]
     pub sig_ed_b64: String,
     #[serde(default)]
     pub sig_pq_b64: String,
 }
 
-impl RackDescriptor {
+impl ServerDescriptor {
     pub fn signing_bytes(&self) -> Vec<u8> {
         let mut clone = self.clone();
         clone.sig_ed_b64 = String::new();
         clone.sig_pq_b64 = String::new();
         // Member pics ride along unsigned (see GroupDescriptor): old clients
-        // verify these descriptors without knowing the pic field.
+        // verify these descriptors without knowing the pic field. Server
+        // pic/description follow the same rule.
         for m in clone.members.iter_mut() {
             m.pic_b64.clear();
         }
-        serde_json::to_vec(&clone).expect("rack descriptor json")
+        clone.pic_b64.clear();
+        clone.description.clear();
+        clone.default_group_id.clear();
+        for g in clone.groups.iter_mut() {
+            g.category.clear();
+        }
+        serde_json::to_vec(&clone).expect("server descriptor json")
     }
     pub fn member(&self, userid: &str) -> Option<&GroupMember> {
         self.members.iter().find(|m| m.userid == userid)
@@ -201,9 +231,75 @@ impl RackDescriptor {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-pub struct RackState {
-    pub descriptor: RackDescriptor,
+pub struct ServerState {
+    pub descriptor: ServerDescriptor,
     pub accepted: bool,
+}
+
+/// A pasteable group/server invitation: the (pic-stripped, owner-signed)
+/// descriptor plus the relay node addresses the inviter uses, so redeeming
+/// bootstraps a fresh install that shares no node with the group yet.
+/// Personal by design: the descriptor must already list the redeemer as a
+/// member, which `Core::redeem_invite` verifies before trusting anything.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct InviteCode {
+    pub v: u32,
+    /// "group" or "server" (wire value "rack" for pre-rename codes).
+    pub kind: String,
+    /// Relay addresses (`host:port` or `https://...`) to add on redeem.
+    pub nodes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub descriptor: Option<GroupDescriptor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Wire name stays "rack" so codes minted by older clients still decode.
+    #[serde(rename = "rack")]
+    pub server: Option<ServerDescriptor>,
+}
+
+pub const MAX_INVITE_NODES: usize = 8;
+pub const MAX_INVITE_LEN: usize = 2 * 1024 * 1024;
+
+impl InviteCode {
+    pub fn encode(&self) -> String {
+        let json = serde_json::to_vec(self).expect("invite json");
+        xsro_rs::b64u_encode(&json)
+    }
+
+    pub fn decode(encoded: &str) -> Result<Self, String> {
+        let trimmed = encoded.trim();
+        if trimmed.len() > MAX_INVITE_LEN {
+            return Err("invite code too large".into());
+        }
+        let raw = xsro_rs::b64u_decode_strict(trimmed).map_err(|e| e.to_string())?;
+        let code: InviteCode = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+        if code.v != 1 {
+            return Err("unsupported invite version".into());
+        }
+        match code.kind.as_str() {
+            "group" => {
+                if code.descriptor.is_none() || code.server.is_some() {
+                    return Err("group invite missing its descriptor".into());
+                }
+            }
+            "rack" | "server" => {
+                if code.server.is_none() || code.descriptor.is_some() {
+                    return Err("server invite missing its descriptor".into());
+                }
+            }
+            _ => return Err("unknown invite kind".into()),
+        }
+        if code.nodes.len() > MAX_INVITE_NODES {
+            return Err("invite carries too many nodes".into());
+        }
+        if code
+            .nodes
+            .iter()
+            .any(|n| n.trim().is_empty() || n.len() > 253)
+        {
+            return Err("invite carries an invalid node address".into());
+        }
+        Ok(code)
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -242,12 +338,15 @@ pub struct AppState {
     /// My own profile picture (JPEG, base64url), shared on my contact card.
     #[serde(default)]
     pub profile_pic_b64: String,
-    /// Group racks (containers listing groups), by rack_id.
-    #[serde(default)]
-    pub racks: BTreeMap<String, RackState>,
+    /// Group servers (containers listing groups), by server_id.
+    #[serde(default, alias = "racks")]
+    pub servers: BTreeMap<String, ServerState>,
     /// Unsent composer drafts by conversation id (inside sealed state).
     #[serde(default)]
     pub drafts: BTreeMap<String, String>,
+    /// Conversations muted locally (no sound/desktop alerts).
+    #[serde(default)]
+    pub muted: Vec<String>,
 }
 
 impl Default for AppState {
@@ -268,8 +367,9 @@ impl Default for AppState {
             lock_timeout_sec: 0,
             friend_requests: Vec::new(),
             profile_pic_b64: String::new(),
-            racks: BTreeMap::new(),
+            servers: BTreeMap::new(),
             drafts: BTreeMap::new(),
+            muted: Vec::new(),
         }
     }
 }

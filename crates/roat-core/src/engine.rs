@@ -1,13 +1,13 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use xsro_rs::{EnvelopeV3, ReplayStore};
+use xsro_rs::{EnvelopeV3, ReplayStore, SignerPublic};
 
 use crate::identity::{derive_userid, now_ms, signer_mailbox_token, ContactCard, Identity, Result};
 use crate::proto::{send_req, ClientReq, RelayNode, RelayResp};
 use crate::state::{
     new_local_id, AppState, Contact, FileData, FriendRequest, GroupDescriptor, GroupMember,
-    GroupState, HistoryMsg, OutboxEntry,
+    GroupState, HistoryMsg, InviteCode, OutboxEntry, MAX_INVITE_NODES,
 };
 
 /// Exponential backoff after a failed delivery: 8s * 2^attempts capped at
@@ -71,12 +71,12 @@ struct Inner {
     /// Sender's contact card, carried by `friend_request` messages.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     card: Option<ContactCard>,
-    /// Rack descriptor, carried by `rack_invite`/`rack_update` messages.
+    /// Server descriptor, carried by `rack_invite`/`rack_update` messages.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    rack: Option<crate::state::RackDescriptor>,
-    /// Rack id for `rack_leave` messages.
+    server: Option<crate::state::ServerDescriptor>,
+    /// Server id for `rack_leave` messages.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    rack_id: Option<String>,
+    server_id: Option<String>,
 }
 
 impl Inner {
@@ -109,6 +109,27 @@ pub struct NodeStatus {
     pub ok: bool,
     pub error: Option<String>,
     pub at_ms: u64,
+}
+
+/// Parsed+verified view of a pasted invite code, shown before redeeming.
+#[derive(Clone, Debug, Serialize)]
+pub struct InvitePreview {
+    pub kind: String,
+    pub id: String,
+    pub name: String,
+    pub owner_userid: String,
+    pub owner_name: String,
+    pub nodes: Vec<String>,
+    pub member_count: usize,
+    pub revision: u64,
+    pub already_known: bool,
+    pub accepted: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct InviteRedeem {
+    pub preview: InvitePreview,
+    pub nodes_added: Vec<String>,
 }
 
 /// Snapshot view of a node's status: "ok" | "err" | "unknown" (never checked).
@@ -266,27 +287,6 @@ impl Core {
         let d = h.finalize();
         let idx = (d[0] as usize) % self.nodes.len();
         Ok(self.nodes[idx].clone())
-    }
-
-    async fn register_on(&self, node: &RelayNode) -> Result<()> {
-        let ts = now_ms();
-        let sig = self.identity.ed_sign(&crate::proto::register_sig_msg(
-            &self.identity.mailbox_token,
-            ts,
-        ));
-        let req = ClientReq::Register {
-            token: self.identity.mailbox_token.clone(),
-            userid: self.identity.signer_userid(),
-            signer_ed_b64: self.identity.ed_public_b64(),
-            signer_pq_b64: self.identity.pq_public_b64(),
-            ts,
-            sig_b64: xsro_rs::b64u_encode(&sig),
-        };
-        match send_req(&node.addr, &req).await? {
-            RelayResp::OkRegister => Ok(()),
-            RelayResp::Err { error } => Err(error),
-            _ => Err("unexpected relay response".into()),
-        }
     }
 
     fn encrypt_inner(&self, to: &Contact, inner: &Inner) -> Result<EnvelopeV3> {
@@ -589,6 +589,10 @@ impl Core {
             if let Some(m) = msgs.iter_mut().find(|m| m.id == target_id) {
                 m.deleted = true;
                 m.file = None;
+                m.body.clear();
+                m.reply_body = None;
+                m.mentions.clear();
+                m.reactions.clear();
             }
         }
         let mut inner = Inner::new("delete_msg");
@@ -680,20 +684,62 @@ impl Core {
         self.typing.retain(|_, expiry| *expiry > now_ms());
         // Per-node: one bad node must not block the others (its status goes
         // red instead). The first error is still returned at the end.
+        // Registration runs concurrently (one shared signature): a dead
+        // node costs one connect timeout total, not one per node paid in
+        // sequence — this runs on the boot path before first paint.
         let mut first_err: Option<String> = None;
+        let reg_ts = now_ms();
+        let reg_sig = xsro_rs::b64u_encode(&self.identity.ed_sign(
+            &crate::proto::register_sig_msg(&self.identity.mailbox_token, reg_ts),
+        ));
+        let reg_token = self.identity.mailbox_token.clone();
+        let reg_userid = self.identity.signer_userid();
+        let reg_ed = self.identity.ed_public_b64();
+        let reg_pq = self.identity.pq_public_b64();
+        let mut reg_join = tokio::task::JoinSet::new();
         for node in self.nodes.clone() {
             if self.registered_nodes.contains(&node.addr) {
                 continue;
             }
-            match self.register_on(&node).await {
-                Ok(()) => {
-                    self.registered_nodes.insert(node.addr.clone());
-                    self.set_node_ok(&node.addr);
-                }
-                Err(e) => {
-                    self.set_node_err(&node.addr, e.clone());
-                    if first_err.is_none() {
-                        first_err = Some(e);
+            let req = ClientReq::Register {
+                token: reg_token.clone(),
+                userid: reg_userid.clone(),
+                signer_ed_b64: reg_ed.clone(),
+                signer_pq_b64: reg_pq.clone(),
+                ts: reg_ts,
+                sig_b64: reg_sig.clone(),
+            };
+            let addr = node.addr.clone();
+            reg_join.spawn(async move {
+                let resp = send_req(&addr, &req).await;
+                (addr, resp)
+            });
+        }
+        while let Some(joined) = reg_join.join_next().await {
+            if let Ok((addr, resp)) = joined {
+                match resp {
+                    Ok(RelayResp::OkRegister) => {
+                        self.registered_nodes.insert(addr.clone());
+                        self.set_node_ok(&addr);
+                    }
+                    Ok(RelayResp::Err { error }) => {
+                        self.set_node_err(&addr, error.clone());
+                        if first_err.is_none() {
+                            first_err = Some(error);
+                        }
+                    }
+                    Ok(_) => {
+                        let e = "unexpected relay response".to_string();
+                        self.set_node_err(&addr, e.clone());
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                    Err(e) => {
+                        self.set_node_err(&addr, e.clone());
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
                     }
                 }
             }
@@ -834,6 +880,15 @@ impl Core {
         Ok(processed)
     }
 
+    /// Group-scoped inner messages are only honored from accepted members.
+    fn group_participant(&self, gid: &str, from: &str) -> bool {
+        self.state
+            .groups
+            .get(gid)
+            .map(|g| g.accepted && g.descriptor.member(from).is_some())
+            .unwrap_or(false)
+    }
+
     fn conv_for(&self, contact_userid: &str, inner: &Inner) -> String {
         if let Some(gid) = &inner.group_id {
             format!("group:{gid}")
@@ -868,7 +923,7 @@ impl Core {
                 if let Some(ack_for) = &inner.ack_for {
                     for conv_msgs in self.state.history.values_mut() {
                         for m in conv_msgs.iter_mut() {
-                            if &m.id == ack_for {
+                            if &m.id == ack_for && m.dir == "out" {
                                 m.delivered = true;
                             }
                         }
@@ -879,7 +934,7 @@ impl Core {
                 if let Some(ack_for) = &inner.ack_for {
                     for conv_msgs in self.state.history.values_mut() {
                         for m in conv_msgs.iter_mut() {
-                            if &m.id == ack_for {
+                            if &m.id == ack_for && m.dir == "out" {
                                 m.read = true;
                                 m.delivered = true;
                                 if !m.read_by.contains(&from) {
@@ -891,11 +946,21 @@ impl Core {
                 }
             }
             "edit" => {
+                if inner
+                    .group_id
+                    .as_ref()
+                    .map(|gid| !self.group_participant(gid, &from))
+                    .unwrap_or(false)
+                {
+                    return;
+                }
                 let conv = self.conv_for(&from, inner);
                 if let Some(target) = &inner.ack_for {
                     if let Some(msgs) = self.state.history.get_mut(&conv) {
                         if let Some(m) = msgs.iter_mut().find(|m| {
-                            &m.id == target && m.from_userid.as_deref() == Some(from.as_str())
+                            &m.id == target
+                                && !m.deleted
+                                && m.from_userid.as_deref() == Some(from.as_str())
                         }) {
                             m.body = inner.body.clone().unwrap_or_default();
                             m.edited = true;
@@ -904,21 +969,45 @@ impl Core {
                 }
             }
             "delete_msg" => {
+                if inner
+                    .group_id
+                    .as_ref()
+                    .map(|gid| !self.group_participant(gid, &from))
+                    .unwrap_or(false)
+                {
+                    return;
+                }
                 let conv = self.conv_for(&from, inner);
                 if let Some(target) = &inner.ack_for {
                     if let Some(msgs) = self.state.history.get_mut(&conv) {
-                        if let Some(m) = msgs.iter_mut().find(|m| &m.id == target) {
+                        if let Some(m) = msgs.iter_mut().find(|m| {
+                            &m.id == target && m.from_userid.as_deref() == Some(from.as_str())
+                        }) {
+                            // Wipe content, not just the file: "delete for
+                            // everyone" must not leave plaintext in state.
                             m.deleted = true;
                             m.file = None;
+                            m.body.clear();
+                            m.reply_body = None;
+                            m.mentions.clear();
+                            m.reactions.clear();
                         }
                     }
                 }
             }
             "reaction" => {
+                if inner
+                    .group_id
+                    .as_ref()
+                    .map(|gid| !self.group_participant(gid, &from))
+                    .unwrap_or(false)
+                {
+                    return;
+                }
                 let conv = self.conv_for(&from, inner);
                 if let Some(target) = &inner.target_id {
                     if let Some(msgs) = self.state.history.get_mut(&conv) {
-                        if let Some(m) = msgs.iter_mut().find(|m| &m.id == target) {
+                        if let Some(m) = msgs.iter_mut().find(|m| &m.id == target && !m.deleted) {
                             let emoji = inner.emoji.clone().unwrap_or_default();
                             if emoji.is_empty() {
                                 m.reactions.remove(&from);
@@ -930,6 +1019,14 @@ impl Core {
                 }
             }
             "typing" => {
+                if inner
+                    .group_id
+                    .as_ref()
+                    .map(|gid| !self.group_participant(gid, &from))
+                    .unwrap_or(false)
+                {
+                    return;
+                }
                 let key = match &inner.group_id {
                     Some(gid) => format!("group:{gid}:{from}"),
                     None => from.clone(),
@@ -956,7 +1053,14 @@ impl Core {
             }
             "friend_request" => {
                 if let Some(card) = &inner.card {
-                    let valid = card.userid != self.identity.userid
+                    // The card must be the envelope sender's own (pinned)
+                    // keys — otherwise anyone could spoof requests for
+                    // third parties and get their keys pinned on accept.
+                    let valid = card.userid == from
+                        && card.userid != self.identity.userid
+                        && card.signer_public == contact.signer_public
+                        && card.recipient_public == contact.recipient_public
+                        && card.pic_b64.len() <= 700_000
                         && derive_userid(&card.signer_public, &card.recipient_public)
                             == card.userid;
                     if valid {
@@ -979,15 +1083,35 @@ impl Core {
                 }
             }
             "rack_invite" | "rack_update" => {
-                if let Some(desc) = &inner.rack {
-                    if self.verify_rack(desc) {
+                if let Some(desc) = &inner.server {
+                    // Owner is pinned at first sight: a later descriptor
+                    // claiming a different owner is a takeover attempt.
+                    let fresh = self
+                        .state
+                        .servers
+                        .get(&desc.server_id)
+                        .map(|r| {
+                            desc.revision > r.descriptor.revision
+                                && desc.owner_userid == r.descriptor.owner_userid
+                        })
+                        .unwrap_or(true);
+                    if fresh && self.verify_server_desc(&from, contact, desc) {
                         let is_update = inner.kind == "rack_update";
-                        let rid = desc.rack_id.clone();
-                        self.state.racks.insert(
+                        let rid = desc.server_id.clone();
+                        // Preserve a prior Join: an update arriving before
+                        // the user accepts must not silently auto-join, and
+                        // a re-sent invite must not un-join them.
+                        let accepted = self
+                            .state
+                            .servers
+                            .get(&rid)
+                            .map(|r| r.accepted)
+                            .unwrap_or(false);
+                        self.state.servers.insert(
                             rid.clone(),
-                            crate::state::RackState {
+                            crate::state::ServerState {
                                 descriptor: desc.clone(),
-                                accepted: is_update,
+                                accepted,
                             },
                         );
                         if !is_update {
@@ -997,7 +1121,7 @@ impl Core {
                                     env.message_id.clone(),
                                     "sys",
                                     Some(from.clone()),
-                                    format!("invited to rack \"{}\"", desc.name),
+                                    format!("invited to server \"{}\"", desc.name),
                                 ),
                             );
                         }
@@ -1005,8 +1129,22 @@ impl Core {
                 }
             }
             "rack_leave" => {
-                if let Some(rid) = &inner.rack_id {
-                    self.handle_rack_leave(&from, rid).await;
+                if let Some(rid) = &inner.server_id {
+                    self.handle_server_leave(&from, rid).await;
+                }
+            }
+            "rack_accepted" => {
+                if let Some(rid) = &inner.server_id {
+                    if let Some(rs) = self.state.servers.get(rid).cloned() {
+                        let desc = rs.descriptor;
+                        if desc.owner_userid == self.identity.userid {
+                            if let Some(member) = desc.member(&from).cloned() {
+                                let gids: Vec<String> =
+                                    desc.groups.iter().map(|g| g.group_id.clone()).collect();
+                                self.server_sync_add(&gids, &member).await;
+                            }
+                        }
+                    }
                 }
             }
             "group_leave" => {
@@ -1016,14 +1154,29 @@ impl Core {
             }
             "group_invite" | "group_update" => {
                 if let Some(desc) = &inner.descriptor {
-                    if self.verify_descriptor(desc) {
+                    let fresh = self
+                        .state
+                        .groups
+                        .get(&desc.group_id)
+                        .map(|g| {
+                            desc.revision > g.descriptor.revision
+                                && desc.owner_userid == g.descriptor.owner_userid
+                        })
+                        .unwrap_or(true);
+                    if fresh && self.verify_group_desc(&from, contact, desc) {
                         let gid = desc.group_id.clone();
                         let is_update = inner.kind == "group_update";
+                        let accepted = self
+                            .state
+                            .groups
+                            .get(&gid)
+                            .map(|g| g.accepted)
+                            .unwrap_or(false);
                         self.state.groups.insert(
                             gid.clone(),
                             GroupState {
                                 descriptor: desc.clone(),
-                                accepted: is_update,
+                                accepted,
                             },
                         );
                         if !is_update {
@@ -1093,6 +1246,11 @@ impl Core {
             self.state.groups.remove(group_id);
             return;
         }
+        // Only an actual member's leave needs processing; anything else is
+        // just forced revision churn from a former member.
+        if desc.member(from_userid).is_none() {
+            return;
+        }
         if desc.owner_userid != self.identity.userid {
             return;
         }
@@ -1111,7 +1269,19 @@ impl Core {
         }
     }
 
-    fn verify_descriptor(&self, desc: &GroupDescriptor) -> bool {
+    fn verify_group_desc(&self, from: &str, contact: &Contact, desc: &GroupDescriptor) -> bool {
+        if !owner_bound(
+            from,
+            contact,
+            &desc.owner_userid,
+            &desc.owner_signer_public,
+            &desc.members,
+        ) {
+            return false;
+        }
+        if desc.member(&self.identity.userid).is_none() || !members_sane(&desc.members) {
+            return false;
+        }
         let bytes = desc.signing_bytes();
         let ed_sig = xsro_rs::b64u_decode_strict(&desc.sig_ed_b64).unwrap_or_default();
         let pq_sig = xsro_rs::b64u_decode_strict(&desc.sig_pq_b64).unwrap_or_default();
@@ -1127,14 +1297,31 @@ impl Core {
         Ok(())
     }
 
-    fn verify_rack(&self, desc: &crate::state::RackDescriptor) -> bool {
+    fn verify_server_desc(
+        &self,
+        from: &str,
+        contact: &Contact,
+        desc: &crate::state::ServerDescriptor,
+    ) -> bool {
+        if !owner_bound(
+            from,
+            contact,
+            &desc.owner_userid,
+            &desc.owner_signer_public,
+            &desc.members,
+        ) {
+            return false;
+        }
+        if desc.member(&self.identity.userid).is_none() || !members_sane(&desc.members) {
+            return false;
+        }
         let bytes = desc.signing_bytes();
         let ed_sig = xsro_rs::b64u_decode_strict(&desc.sig_ed_b64).unwrap_or_default();
         let pq_sig = xsro_rs::b64u_decode_strict(&desc.sig_pq_b64).unwrap_or_default();
         xsro_rs::verify_bytes(&desc.owner_signer_public, &bytes, &ed_sig, &pq_sig).is_ok()
     }
 
-    fn sign_rack(&self, desc: &mut crate::state::RackDescriptor) -> Result<()> {
+    fn sign_server_desc(&self, desc: &mut crate::state::ServerDescriptor) -> Result<()> {
         let bytes = desc.signing_bytes();
         let (ed, pq) =
             xsro_rs::sign_bytes(&self.identity.signer.secret, &bytes).map_err(|e| e.to_string())?;
@@ -1143,9 +1330,9 @@ impl Core {
         Ok(())
     }
 
-    async fn fanout_rack(
+    async fn fanout_server(
         &mut self,
-        desc: &crate::state::RackDescriptor,
+        desc: &crate::state::ServerDescriptor,
         invite_all: bool,
         invite_to: Option<&str>,
     ) {
@@ -1157,34 +1344,126 @@ impl Core {
                 "rack_update"
             };
             let mut inner = Inner::new(kind);
-            inner.rack_id = Some(desc.rack_id.clone());
-            inner.rack = Some(desc.clone());
+            inner.server_id = Some(desc.server_id.clone());
+            inner.server = Some(desc.clone());
             let _ = self.send_inner_to(&m.userid, inner).await;
         }
     }
 
-    fn own_rack_desc(&self, rack_id: &str) -> Result<crate::state::RackDescriptor> {
-        let r = self.state.racks.get(rack_id).ok_or("unknown rack")?;
+    /// Seed a contact from a descriptor member entry if we have none, so
+    /// fan-out to that member can actually deliver (mirrors the
+    /// find-or-create pattern in `send_friend_request`).
+    fn ensure_member_contact(&mut self, m: &GroupMember) {
+        if !self.state.contacts.contains_key(&m.userid) {
+            self.state.contacts.insert(
+                m.userid.clone(),
+                Contact {
+                    userid: m.userid.clone(),
+                    name: String::new(),
+                    recipient_public: m.recipient_public.clone(),
+                    signer_public: m.signer_public.clone(),
+                    pending: true,
+                    pic_b64: m.pic_b64.clone(),
+                },
+            );
+        }
+    }
+
+    /// Keep server membership authoritative for the groups it lists: mirror a
+    /// server join into every listed group this device owns (the server owner
+    /// is normally the group owner for server-created groups). Groups owned
+    /// by someone else are pointers only — their owner controls membership.
+    async fn server_sync_add(&mut self, group_ids: &[String], member: &GroupMember) {
+        let mut descs = Vec::new();
+        for gid in group_ids {
+            if let Some(g) = self.state.groups.get(gid) {
+                if g.descriptor.owner_userid == self.identity.userid
+                    && g.descriptor.member(&member.userid).is_none()
+                {
+                    descs.push(g.descriptor.clone());
+                }
+            }
+        }
+        for mut desc in descs {
+            desc.members.push(member.clone());
+            desc.revision += 1;
+            if self.sign_descriptor(&mut desc).is_ok() {
+                self.state.groups.insert(
+                    desc.group_id.clone(),
+                    GroupState {
+                        descriptor: desc.clone(),
+                        accepted: true,
+                    },
+                );
+                self.ensure_member_contact(member);
+                let invite_to = member.userid.clone();
+                self.fanout_descriptor(&desc, Some(&invite_to)).await;
+            }
+        }
+    }
+
+    /// Mirror a server leave/removal into every listed group this device owns,
+    /// so a removed server member stops receiving (and can no longer post to)
+    /// the server's channels.
+    async fn server_sync_remove(&mut self, group_ids: &[String], userid: &str) {
+        let mut descs = Vec::new();
+        for gid in group_ids {
+            if let Some(g) = self.state.groups.get(gid) {
+                if g.descriptor.owner_userid == self.identity.userid
+                    && g.descriptor.member(userid).is_some()
+                    && userid != g.descriptor.owner_userid
+                {
+                    descs.push(g.descriptor.clone());
+                }
+            }
+        }
+        for mut desc in descs {
+            desc.members.retain(|m| m.userid != userid);
+            desc.revision += 1;
+            if self.sign_descriptor(&mut desc).is_ok() {
+                self.state.groups.insert(
+                    desc.group_id.clone(),
+                    GroupState {
+                        descriptor: desc.clone(),
+                        accepted: true,
+                    },
+                );
+                let remaining: Vec<GroupMember> = desc.members.clone();
+                for m in &remaining {
+                    self.ensure_member_contact(m);
+                }
+                self.fanout_descriptor(&desc, None).await;
+            }
+        }
+    }
+
+    fn own_server_desc(&self, server_id: &str) -> Result<crate::state::ServerDescriptor> {
+        let r = self.state.servers.get(server_id).ok_or("unknown server")?;
         if r.descriptor.owner_userid != self.identity.userid {
-            return Err("only the rack owner can do that".into());
+            return Err("only the server owner can do that".into());
         }
         Ok(r.descriptor.clone())
     }
 
-    fn new_rack(
+    fn new_server(
         &mut self,
         name: &str,
         members: Vec<GroupMember>,
-        groups: Vec<crate::state::RackGroupRef>,
-    ) -> Result<crate::state::RackDescriptor> {
+        groups: Vec<crate::state::ServerGroupRef>,
+    ) -> Result<crate::state::ServerDescriptor> {
         let mut nonce = vec![0u8; 32];
         getrandom::fill(&mut nonce).map_err(|e| e.to_string())?;
         let mut h = sha2::Sha256::new();
         h.update(self.identity.userid.as_bytes());
         h.update(&nonce);
-        let rack_id = xsro_rs::b64u_encode(&h.finalize());
-        let mut desc = crate::state::RackDescriptor {
-            rack_id,
+        let server_id = xsro_rs::b64u_encode(&h.finalize());
+        let default_group_id = if groups.len() == 1 {
+            groups[0].group_id.clone()
+        } else {
+            String::new()
+        };
+        let mut desc = crate::state::ServerDescriptor {
+            server_id,
             name: name.to_string(),
             owner_userid: self.identity.userid.clone(),
             owner_signer_public: self.identity.signer.public.clone(),
@@ -1192,13 +1471,16 @@ impl Core {
             created_ms: now_ms(),
             members,
             groups,
+            pic_b64: String::new(),
+            description: String::new(),
+            default_group_id,
             sig_ed_b64: String::new(),
             sig_pq_b64: String::new(),
         };
-        self.sign_rack(&mut desc)?;
-        self.state.racks.insert(
-            desc.rack_id.clone(),
-            crate::state::RackState {
+        self.sign_server_desc(&mut desc)?;
+        self.state.servers.insert(
+            desc.server_id.clone(),
+            crate::state::ServerState {
                 descriptor: desc.clone(),
                 accepted: true,
             },
@@ -1206,103 +1488,225 @@ impl Core {
         Ok(desc)
     }
 
-    pub async fn create_rack(&mut self, name: &str, member_userids: &[String]) -> Result<String> {
+    pub async fn create_server(&mut self, name: &str, member_userids: &[String]) -> Result<String> {
         let mut members = vec![self.member_from_contact(&self.identity.userid)?];
         for u in member_userids {
             if u != &self.identity.userid && !members.iter().any(|m| m.userid == *u) {
                 members.push(self.member_from_contact(u)?);
             }
         }
-        let desc = self.new_rack(name, members, vec![])?;
-        let rid = desc.rack_id.clone();
-        self.fanout_rack(&desc, true, None).await;
+        let desc = self.new_server(name, members, vec![])?;
+        let rid = desc.server_id.clone();
+        self.fanout_server(&desc, true, None).await;
         Ok(rid)
     }
 
-    pub async fn convert_group_to_rack(&mut self, group_id: &str) -> Result<String> {
+    pub async fn convert_group_to_server(&mut self, group_id: &str) -> Result<String> {
         let g = self.state.groups.get(group_id).ok_or("unknown group")?;
         if g.descriptor.owner_userid != self.identity.userid {
-            return Err("only the group owner can convert it to a rack".into());
+            return Err("only the group owner can convert it to a server".into());
         }
         let desc_group = g.descriptor.clone();
-        let desc = self.new_rack(
+        let desc = self.new_server(
             &desc_group.name,
             desc_group.members.clone(),
-            vec![crate::state::RackGroupRef {
+            vec![crate::state::ServerGroupRef {
                 group_id: group_id.to_string(),
                 name: desc_group.name.clone(),
+                category: String::new(),
             }],
         )?;
-        let rid = desc.rack_id.clone();
-        self.fanout_rack(&desc, true, None).await;
+        let rid = desc.server_id.clone();
+        self.fanout_server(&desc, true, None).await;
         Ok(rid)
     }
 
-    pub fn accept_rack(&mut self, rack_id: &str) -> Result<()> {
-        let r = self.state.racks.get_mut(rack_id).ok_or("unknown rack")?;
-        r.accepted = true;
+    pub async fn accept_server(&mut self, server_id: &str) -> Result<()> {
+        let desc = self
+            .state
+            .servers
+            .get(server_id)
+            .ok_or("unknown server")?
+            .descriptor
+            .clone();
+        self.state
+            .servers
+            .get_mut(server_id)
+            .ok_or("unknown server")?
+            .accepted = true;
+        // Tell the owner we joined: if the original channel sync was lost
+        // (envelope dropped), the owner re-delivers channel invites.
+        if desc.owner_userid != self.identity.userid && desc.member(&self.identity.userid).is_some()
+        {
+            let mut inner = Inner::new("rack_accepted");
+            inner.server_id = Some(server_id.to_string());
+            let _ = self.send_inner_to(&desc.owner_userid, inner).await;
+        }
         Ok(())
     }
 
-    async fn update_rack(&mut self, mut desc: crate::state::RackDescriptor) -> Result<()> {
+    /// Local-only star/unstar of a history message (saved messages view).
+    pub fn set_starred(&mut self, conv: &str, id: &str, on: bool) -> Result<()> {
+        let msgs = self
+            .state
+            .history
+            .get_mut(conv)
+            .ok_or("unknown conversation")?;
+        let m = msgs
+            .iter_mut()
+            .find(|m| m.id == id)
+            .ok_or("unknown message")?;
+        m.starred = on;
+        Ok(())
+    }
+
+    /// Local-only mute toggle (suppresses sound/desktop alerts per chat).
+    pub fn set_muted(&mut self, conv: &str, on: bool) {
+        toggle_flag(&mut self.state.muted, conv, on);
+    }
+
+    pub async fn set_server_profile(
+        &mut self,
+        server_id: &str,
+        description: &str,
+        pic_b64: &str,
+    ) -> Result<()> {
+        if pic_b64.len() > 700_000 {
+            return Err("server picture too large".into());
+        }
+        let mut desc = self.own_server_desc(server_id)?;
+        desc.description = description.chars().take(500).collect();
+        desc.pic_b64 = pic_b64.to_string();
+        self.update_server(desc).await
+    }
+
+    pub async fn set_server_channel_category(
+        &mut self,
+        server_id: &str,
+        group_id: &str,
+        category: &str,
+    ) -> Result<()> {
+        let mut desc = self.own_server_desc(server_id)?;
+        let cref = desc
+            .groups
+            .iter_mut()
+            .find(|g| g.group_id == group_id)
+            .ok_or("group not in server")?;
+        cref.category = category.chars().take(32).collect();
+        self.update_server(desc).await
+    }
+
+    pub async fn set_server_default_channel(&mut self, server_id: &str, group_id: &str) -> Result<()> {
+        let mut desc = self.own_server_desc(server_id)?;
+        if !group_id.is_empty() && !desc.groups.iter().any(|g| g.group_id == group_id) {
+            return Err("group not in server".into());
+        }
+        desc.default_group_id = group_id.to_string();
+        self.update_server(desc).await
+    }
+
+    /// Owner deletes the server: notify every member (their clients drop
+    /// the server on owner `rack_leave`), then remove it locally. Channels
+    /// survive as standalone groups.
+    pub async fn delete_server(&mut self, server_id: &str) -> Result<()> {
+        let desc = self.own_server_desc(server_id)?;
+        let members: Vec<GroupMember> = desc
+            .members
+            .iter()
+            .filter(|m| m.userid != self.identity.userid)
+            .cloned()
+            .collect();
+        for m in &members {
+            self.ensure_member_contact(m);
+            let mut inner = Inner::new("rack_leave");
+            inner.server_id = Some(server_id.to_string());
+            let _ = self.send_inner_to(&m.userid, inner).await;
+        }
+        self.state.servers.remove(server_id);
+        Ok(())
+    }
+
+    async fn update_server(&mut self, mut desc: crate::state::ServerDescriptor) -> Result<()> {
         desc.revision += 1;
-        self.sign_rack(&mut desc)?;
-        self.state.racks.insert(
-            desc.rack_id.clone(),
-            crate::state::RackState {
+        self.sign_server_desc(&mut desc)?;
+        self.state.servers.insert(
+            desc.server_id.clone(),
+            crate::state::ServerState {
                 descriptor: desc.clone(),
                 accepted: true,
             },
         );
-        self.fanout_rack(&desc, false, None).await;
+        self.fanout_server(&desc, false, None).await;
         Ok(())
     }
 
-    pub async fn rename_rack(&mut self, rack_id: &str, name: &str) -> Result<()> {
-        let mut desc = self.own_rack_desc(rack_id)?;
+    pub async fn rename_server(&mut self, server_id: &str, name: &str) -> Result<()> {
+        let mut desc = self.own_server_desc(server_id)?;
         desc.name = name.to_string();
-        self.update_rack(desc).await
+        self.update_server(desc).await
     }
 
-    pub async fn add_group_to_rack(&mut self, rack_id: &str, group_id: &str) -> Result<()> {
-        let mut desc = self.own_rack_desc(rack_id)?;
+    pub async fn add_channel_to_server(&mut self, server_id: &str, group_id: &str) -> Result<()> {
+        let mut desc = self.own_server_desc(server_id)?;
         if desc.groups.iter().any(|g| g.group_id == group_id) {
-            return Err("group already in rack".into());
+            return Err("group already in server".into());
         }
         let g = self.state.groups.get(group_id).ok_or("unknown group")?;
         if g.descriptor.member(&self.identity.userid).is_none() {
             return Err("you are not a member of that group".into());
         }
         let gname = g.descriptor.name.clone();
-        desc.groups.push(crate::state::RackGroupRef {
+        let server_members: Vec<GroupMember> = desc
+            .members
+            .iter()
+            .filter(|m| m.userid != self.identity.userid)
+            .cloned()
+            .collect();
+        desc.groups.push(crate::state::ServerGroupRef {
             group_id: group_id.to_string(),
             name: gname,
+            category: String::new(),
         });
-        self.update_rack(desc).await
+        if desc.default_group_id.is_empty() {
+            desc.default_group_id = group_id.to_string();
+        }
+        self.update_server(desc).await?;
+        // Mirror server membership into the group (no-op unless we own it).
+        for m in &server_members {
+            self.server_sync_add(&[group_id.to_string()], m).await;
+        }
+        Ok(())
     }
 
-    pub async fn remove_group_from_rack(&mut self, rack_id: &str, group_id: &str) -> Result<()> {
-        let mut desc = self.own_rack_desc(rack_id)?;
+    pub async fn remove_channel_from_server(&mut self, server_id: &str, group_id: &str) -> Result<()> {
+        let mut desc = self.own_server_desc(server_id)?;
         let before = desc.groups.len();
         desc.groups.retain(|g| g.group_id != group_id);
         if desc.groups.len() == before {
-            return Err("group not in rack".into());
+            return Err("group not in server".into());
         }
-        self.update_rack(desc).await
+        if desc.default_group_id == group_id {
+            desc.default_group_id = desc
+                .groups
+                .first()
+                .map(|g| g.group_id.clone())
+                .unwrap_or_default();
+        }
+        self.update_server(desc).await
     }
 
-    pub async fn move_group_in_rack(
+    pub async fn move_channel_in_server(
         &mut self,
-        rack_id: &str,
+        server_id: &str,
         group_id: &str,
         up: bool,
     ) -> Result<()> {
-        let mut desc = self.own_rack_desc(rack_id)?;
+        let mut desc = self.own_server_desc(server_id)?;
         let pos = desc
             .groups
             .iter()
             .position(|g| g.group_id == group_id)
-            .ok_or("group not in rack")?;
+            .ok_or("group not in server")?;
         let other = if up {
             pos.checked_sub(1)
         } else if pos + 1 < desc.groups.len() {
@@ -1312,77 +1716,106 @@ impl Core {
         };
         let Some(other) = other else { return Ok(()) };
         desc.groups.swap(pos, other);
-        self.update_rack(desc).await
+        self.update_server(desc).await
     }
 
-    pub async fn add_rack_member(&mut self, rack_id: &str, userid: &str) -> Result<()> {
-        let mut desc = self.own_rack_desc(rack_id)?;
+    pub async fn add_server_member(&mut self, server_id: &str, userid: &str) -> Result<()> {
+        let mut desc = self.own_server_desc(server_id)?;
         if desc.member(userid).is_some() {
-            return Err("already a rack member".into());
+            return Err("already a server member".into());
         }
-        desc.members.push(self.member_from_contact(userid)?);
+        let member = self.member_from_contact(userid)?;
+        desc.members.push(member.clone());
+        let group_ids: Vec<String> = desc.groups.iter().map(|g| g.group_id.clone()).collect();
         desc.revision += 1;
-        self.sign_rack(&mut desc)?;
-        self.state.racks.insert(
-            desc.rack_id.clone(),
-            crate::state::RackState {
+        self.sign_server_desc(&mut desc)?;
+        self.state.servers.insert(
+            desc.server_id.clone(),
+            crate::state::ServerState {
                 descriptor: desc.clone(),
                 accepted: true,
             },
         );
-        self.fanout_rack(&desc, false, Some(userid)).await;
+        self.fanout_server(&desc, false, Some(userid)).await;
+        // A new server member joins the server's channels we own, too.
+        self.server_sync_add(&group_ids, &member).await;
         Ok(())
     }
 
-    pub async fn remove_rack_member(&mut self, rack_id: &str, userid: &str) -> Result<()> {
-        let mut desc = self.own_rack_desc(rack_id)?;
+    pub async fn remove_server_member(&mut self, server_id: &str, userid: &str) -> Result<()> {
+        let mut desc = self.own_server_desc(server_id)?;
         if userid == desc.owner_userid {
-            return Err("cannot remove the rack owner".into());
+            return Err("cannot remove the server owner".into());
         }
         desc.members.retain(|m| m.userid != userid);
-        self.update_rack(desc).await
+        let group_ids: Vec<String> = desc.groups.iter().map(|g| g.group_id.clone()).collect();
+        self.update_server(desc).await?;
+        self.server_sync_remove(&group_ids, userid).await;
+        Ok(())
     }
 
-    pub async fn leave_rack(&mut self, rack_id: &str) -> Result<()> {
+    pub async fn leave_server(&mut self, server_id: &str) -> Result<()> {
         let desc = self
             .state
-            .racks
-            .get(rack_id)
+            .servers
+            .get(server_id)
             .map(|r| r.descriptor.clone())
-            .ok_or("unknown rack")?;
-        self.state.racks.remove(rack_id);
+            .ok_or("unknown server")?;
+        self.state.servers.remove(server_id);
         if desc.owner_userid != self.identity.userid {
             let mut inner = Inner::new("rack_leave");
-            inner.rack_id = Some(rack_id.to_string());
+            inner.server_id = Some(server_id.to_string());
             let _ = self.send_inner_to(&desc.owner_userid, inner).await;
+            // Leaving a server also leaves its channels (unless we own a
+            // channel ourselves — those survive standalone).
+            let group_ids: Vec<String> = desc.groups.iter().map(|g| g.group_id.clone()).collect();
+            for gid in &group_ids {
+                let mine = self
+                    .state
+                    .groups
+                    .get(gid)
+                    .map(|g| {
+                        g.descriptor.owner_userid != self.identity.userid
+                            && g.descriptor.member(&self.identity.userid).is_some()
+                    })
+                    .unwrap_or(false);
+                if mine {
+                    let _ = self.leave_group(gid).await;
+                }
+            }
         }
         Ok(())
     }
 
-    async fn handle_rack_leave(&mut self, from_userid: &str, rack_id: &str) {
-        let Some(rs) = self.state.racks.get(rack_id).cloned() else {
+    async fn handle_server_leave(&mut self, from_userid: &str, server_id: &str) {
+        let Some(rs) = self.state.servers.get(server_id).cloned() else {
             return;
         };
         let desc = rs.descriptor;
         if desc.owner_userid == from_userid {
-            self.state.racks.remove(rack_id);
+            self.state.servers.remove(server_id);
+            return;
+        }
+        if desc.member(from_userid).is_none() {
             return;
         }
         if desc.owner_userid != self.identity.userid {
             return;
         }
+        let group_ids: Vec<String> = desc.groups.iter().map(|g| g.group_id.clone()).collect();
         let mut new_desc = desc.clone();
         new_desc.members.retain(|m| m.userid != from_userid);
         new_desc.revision += 1;
-        if self.sign_rack(&mut new_desc).is_ok() {
-            self.state.racks.insert(
-                rack_id.to_string(),
-                crate::state::RackState {
+        if self.sign_server_desc(&mut new_desc).is_ok() {
+            self.state.servers.insert(
+                server_id.to_string(),
+                crate::state::ServerState {
                     descriptor: new_desc.clone(),
                     accepted: true,
                 },
             );
-            self.fanout_rack(&new_desc, false, None).await;
+            self.fanout_server(&new_desc, false, None).await;
+            self.server_sync_remove(&group_ids, from_userid).await;
         }
     }
 
@@ -1437,7 +1870,7 @@ impl Core {
         let group_id = xsro_rs::b64u_encode(&h.finalize());
         let mut members = vec![self.member_from_contact(&self.identity.userid)?];
         for u in member_userids {
-            if u != &self.identity.userid {
+            if u != &self.identity.userid && !members.iter().any(|m| m.userid == *u) {
                 members.push(self.member_from_contact(u)?);
             }
         }
@@ -1475,6 +1908,285 @@ impl Core {
         let g = self.state.groups.get_mut(group_id).ok_or("unknown group")?;
         g.accepted = true;
         Ok(())
+    }
+
+    fn invite_nodes(&self) -> Vec<String> {
+        self.nodes
+            .iter()
+            .take(MAX_INVITE_NODES)
+            .map(|n| n.addr.clone())
+            .collect()
+    }
+
+    /// Owner-side: mint a pasteable invite for a group this device owns.
+    /// Pics are stripped (the signature excludes them, so it still
+    /// verifies) to keep the code copyable.
+    pub fn make_invite_group(&self, group_id: &str) -> Result<String> {
+        let mut desc = self.own_group_desc(group_id)?;
+        for m in desc.members.iter_mut() {
+            m.pic_b64.clear();
+        }
+        Ok(InviteCode {
+            v: 1,
+            kind: "group".to_string(),
+            nodes: self.invite_nodes(),
+            descriptor: Some(desc),
+            server: None,
+        }
+        .encode())
+    }
+
+    /// Owner-side: mint a pasteable invite for a server this device owns.
+    /// Unsigned fields (pic, description, default channel, categories)
+    /// are stripped too: a pasted code has no envelope sender to vouch
+    /// for them, and the owner re-syncs them on the next server update.
+    pub fn make_invite_server(&self, server_id: &str) -> Result<String> {
+        let mut desc = self.own_server_desc(server_id)?;
+        for m in desc.members.iter_mut() {
+            m.pic_b64.clear();
+        }
+        desc.pic_b64.clear();
+        desc.description.clear();
+        desc.default_group_id.clear();
+        for g in desc.groups.iter_mut() {
+            g.category.clear();
+        }
+        Ok(InviteCode {
+            v: 1,
+            kind: "rack".to_string(),
+            nodes: self.invite_nodes(),
+            descriptor: None,
+            server: Some(desc),
+        }
+        .encode())
+    }
+
+    /// Verify an invite's claimed owner without an envelope sender: the
+    /// owner's member entry must carry the claimed signer key and that
+    /// key pair must derive the owner userid (same binding as
+    /// `owner_bound`, minus the pinned-contact half a pasted code
+    /// cannot have).
+    fn verify_invite_owner(
+        owner_userid: &str,
+        owner_signer: &SignerPublic,
+        members: &[GroupMember],
+    ) -> Result<()> {
+        let Some(owner) = members.iter().find(|m| m.userid == owner_userid) else {
+            return Err("invite owner is not a member".into());
+        };
+        if owner.signer_public != *owner_signer
+            || derive_userid(&owner.signer_public, &owner.recipient_public) != owner_userid
+        {
+            return Err("invite owner keys do not match the owner".into());
+        }
+        if !members_sane(members) {
+            return Err("invite member list is invalid".into());
+        }
+        Ok(())
+    }
+
+    fn verify_invite_sig(
+        owner_signer: &SignerPublic,
+        signing_bytes: &[u8],
+        sig_ed_b64: &str,
+        sig_pq_b64: &str,
+    ) -> Result<()> {
+        let ed_sig = xsro_rs::b64u_decode_strict(sig_ed_b64).unwrap_or_default();
+        let pq_sig = xsro_rs::b64u_decode_strict(sig_pq_b64).unwrap_or_default();
+        xsro_rs::verify_bytes(owner_signer, signing_bytes, &ed_sig, &pq_sig)
+            .map_err(|_| "invite signature does not verify".to_string())
+    }
+
+    /// Parse-free validation shared by preview and redeem. Never trusts
+    /// the code until signature, owner binding, membership of *me*, and
+    /// owner-pin/revision monotonicity (vs known state) all pass.
+    fn validate_invite(&self, code: &InviteCode) -> Result<InvitePreview> {
+        let my = &self.identity.userid;
+        let owner_name = |uid: &str| {
+            self.state
+                .contacts
+                .get(uid)
+                .map(|c| c.name.clone())
+                .unwrap_or_default()
+        };
+        match code.kind.as_str() {
+            "group" => {
+                let desc = code
+                    .descriptor
+                    .as_ref()
+                    .ok_or("group invite missing descriptor")?;
+                if desc.owner_userid == *my {
+                    return Err("this invite is for a group you own".into());
+                }
+                Self::verify_invite_owner(
+                    &desc.owner_userid,
+                    &desc.owner_signer_public,
+                    &desc.members,
+                )?;
+                Self::verify_invite_sig(
+                    &desc.owner_signer_public,
+                    &desc.signing_bytes(),
+                    &desc.sig_ed_b64,
+                    &desc.sig_pq_b64,
+                )?;
+                if desc.member(my).is_none() {
+                    return Err(
+                        "this invite does not list you as a member — ask the owner to add you first"
+                            .into(),
+                    );
+                }
+                let (known, accepted) = match self.state.groups.get(&desc.group_id) {
+                    Some(g) => {
+                        if g.descriptor.owner_userid != desc.owner_userid {
+                            return Err("invite claims a different group owner".into());
+                        }
+                        if desc.revision < g.descriptor.revision {
+                            return Err("this invite is stale".into());
+                        }
+                        (true, g.accepted)
+                    }
+                    None => (false, false),
+                };
+                Ok(InvitePreview {
+                    kind: "group".to_string(),
+                    id: desc.group_id.clone(),
+                    name: desc.name.clone(),
+                    owner_userid: desc.owner_userid.clone(),
+                    owner_name: owner_name(&desc.owner_userid),
+                    nodes: code.nodes.clone(),
+                    member_count: desc.members.len(),
+                    revision: desc.revision,
+                    already_known: known,
+                    accepted,
+                })
+            }
+            "rack" | "server" => {
+                let desc = code
+                    .server
+                    .as_ref()
+                    .ok_or("server invite missing descriptor")?;
+                if desc.owner_userid == *my {
+                    return Err("this invite is for a server you own".into());
+                }
+                Self::verify_invite_owner(
+                    &desc.owner_userid,
+                    &desc.owner_signer_public,
+                    &desc.members,
+                )?;
+                Self::verify_invite_sig(
+                    &desc.owner_signer_public,
+                    &desc.signing_bytes(),
+                    &desc.sig_ed_b64,
+                    &desc.sig_pq_b64,
+                )?;
+                if desc.member(my).is_none() {
+                    return Err(
+                        "this invite does not list you as a member — ask the owner to add you first"
+                            .into(),
+                    );
+                }
+                let (known, accepted) = match self.state.servers.get(&desc.server_id) {
+                    Some(r) => {
+                        if r.descriptor.owner_userid != desc.owner_userid {
+                            return Err("invite claims a different server owner".into());
+                        }
+                        if desc.revision < r.descriptor.revision {
+                            return Err("this invite is stale".into());
+                        }
+                        (true, r.accepted)
+                    }
+                    None => (false, false),
+                };
+                Ok(InvitePreview {
+                    kind: "server".to_string(),
+                    id: desc.server_id.clone(),
+                    name: desc.name.clone(),
+                    owner_userid: desc.owner_userid.clone(),
+                    owner_name: owner_name(&desc.owner_userid),
+                    nodes: code.nodes.clone(),
+                    member_count: desc.members.len(),
+                    revision: desc.revision,
+                    already_known: known,
+                    accepted,
+                })
+            }
+            _ => Err("unknown invite kind".into()),
+        }
+    }
+
+    pub fn preview_invite(&self, encoded: &str) -> Result<InvitePreview> {
+        let code = InviteCode::decode(encoded)?;
+        self.validate_invite(&code)
+    }
+
+    /// Redeem a pasted invite: verify, seed every member as a pending
+    /// contact (group fan-out encrypts per member contact, and a fresh
+    /// install has none), store the group/server as a pending invite, and
+    /// merge the carried node addresses into this device's relay list.
+    /// Returns the preview plus the node addresses newly added (the
+    /// backend persists those to nodes.json). Joining itself stays the
+    /// existing accept flow, so a server redeem still tells the owner via
+    /// `rack_accepted` on accept and the owner re-syncs channels.
+    pub fn redeem_invite(&mut self, encoded: &str) -> Result<InviteRedeem> {
+        let code = InviteCode::decode(encoded)?;
+        let preview = self.validate_invite(&code)?;
+        match code.kind.as_str() {
+            "group" => {
+                let desc = code.descriptor.clone().expect("validated");
+                let my_userid = self.identity.userid.clone();
+                for m in desc.members.iter().filter(|m| m.userid != my_userid) {
+                    self.ensure_member_contact(m);
+                }
+                let accepted = self
+                    .state
+                    .groups
+                    .get(&desc.group_id)
+                    .map(|g| g.accepted)
+                    .unwrap_or(false);
+                self.state.groups.insert(
+                    desc.group_id.clone(),
+                    GroupState {
+                        descriptor: desc,
+                        accepted,
+                    },
+                );
+            }
+            "rack" | "server" => {
+                let desc = code.server.clone().expect("validated");
+                let my_userid = self.identity.userid.clone();
+                for m in desc.members.iter().filter(|m| m.userid != my_userid) {
+                    self.ensure_member_contact(m);
+                }
+                let accepted = self
+                    .state
+                    .servers
+                    .get(&desc.server_id)
+                    .map(|r| r.accepted)
+                    .unwrap_or(false);
+                self.state.servers.insert(
+                    desc.server_id.clone(),
+                    crate::state::ServerState {
+                        descriptor: desc,
+                        accepted,
+                    },
+                );
+            }
+            _ => unreachable!("validate_invite rejects other kinds"),
+        }
+        let mut nodes_added = Vec::new();
+        for addr in &code.nodes {
+            if !self.nodes.iter().any(|n| n.addr == *addr) {
+                self.nodes.push(RelayNode {
+                    id: addr.clone(),
+                    addr: addr.clone(),
+                });
+                nodes_added.push(addr.clone());
+            }
+        }
+        Ok(InviteRedeem {
+            preview,
+            nodes_added,
+        })
     }
 
     pub async fn add_member(&mut self, group_id: &str, userid: &str) -> Result<()> {
@@ -1528,6 +2240,26 @@ impl Core {
             },
         );
         self.fanout_descriptor(&desc, None).await;
+        // Keep server channel refs in sync with the new name (servers we own).
+        let new_name = desc.name.clone();
+        let server_ids: Vec<String> = self
+            .state
+            .servers
+            .values()
+            .filter(|r| {
+                r.descriptor.owner_userid == self.identity.userid
+                    && r.descriptor.groups.iter().any(|g| g.group_id == group_id)
+            })
+            .map(|r| r.descriptor.server_id.clone())
+            .collect();
+        for rid in server_ids {
+            if let Ok(mut rdesc) = self.own_server_desc(&rid) {
+                for g in rdesc.groups.iter_mut().filter(|g| g.group_id == group_id) {
+                    g.name = new_name.clone();
+                }
+                let _ = self.update_server(rdesc).await;
+            }
+        }
         Ok(())
     }
 
@@ -1721,6 +2453,46 @@ impl Core {
     pub fn decline_friend_request(&mut self, userid: &str) {
         self.state.friend_requests.retain(|r| r.userid != userid);
     }
+}
+
+/// Every descriptor member must be who they claim: unique userids, capped
+/// count/pic size, and keys that actually derive the userid. Stops a
+/// malicious owner seeding victim-userid + attacker keys (which the
+/// friend-request flow would otherwise pin as a trusted contact).
+fn members_sane(members: &[GroupMember]) -> bool {
+    if members.is_empty() || members.len() > 256 {
+        return false;
+    }
+    let mut seen = HashSet::new();
+    members.iter().all(|m| {
+        seen.insert(m.userid.clone())
+            && m.pic_b64.len() <= 700_000
+            && derive_userid(&m.signer_public, &m.recipient_public) == m.userid
+    })
+}
+
+/// Bind a descriptor's claimed owner to the authenticated envelope sender:
+/// the sender must be the owner, the owner's member entry must carry the
+/// signer key the descriptor claims (and that the envelope was pinned to),
+/// and that key pair must actually derive the owner userid. Without this
+/// any contact could forge descriptors for groups/servers they don't own.
+fn owner_bound(
+    from: &str,
+    contact: &Contact,
+    owner_userid: &str,
+    owner_signer: &SignerPublic,
+    members: &[GroupMember],
+) -> bool {
+    if from != owner_userid {
+        return false;
+    }
+    let Some(owner) = members.iter().find(|m| m.userid == owner_userid) else {
+        return false;
+    };
+    owner.signer_public == *owner_signer
+        && owner.signer_public == contact.signer_public
+        && owner.recipient_public == contact.recipient_public
+        && derive_userid(&owner.signer_public, &owner.recipient_public) == owner_userid
 }
 
 fn toggle_flag(list: &mut Vec<String>, value: &str, on: bool) {

@@ -340,23 +340,71 @@ pub struct ReleaseAsset {
 }
 
 pub async fn fetch_latest_release() -> BoxResult<LatestRelease> {
+    // List releases and pick the highest published version ourselves instead
+    // of trusting GitHub's /releases/latest pointer: that endpoint ignores
+    // drafts (and prereleases), so a freshly tagged release still sitting as
+    // a draft — or a newer release published after an older one — made the
+    // updater compare against a stale version and report "latest" wrongly.
     let resp = http_client()
-        .get("https://api.github.com/repos/TriponOSS/roat/releases/latest")
+        .get("https://api.github.com/repos/TriponOSS/roat/releases?per_page=20")
         .header("Accept", "application/vnd.github+json")
         .send()
         .await
         .map_err(|e| format!("connect github.com: {e}"))?;
+    let status = resp.status();
     let bytes = resp
         .bytes()
         .await
         .map_err(|e| format!("connect github.com: {e}"))?;
+    if !status.is_success() {
+        return Err(format!("github releases: HTTP {status}"));
+    }
     let v: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-    let tag = v
-        .get("tag_name")
-        .and_then(|x| x.as_str())
-        .ok_or_else(|| "no tag_name in GitHub release response".to_string())?
-        .to_string();
-    Ok(LatestRelease {
+    select_latest_release(&v).ok_or_else(|| "no published release found".into())
+}
+
+fn cmp_release_tag(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let parse = |s: &str| {
+        let s = s.trim().trim_start_matches('v');
+        let (core, pre) = match s.split_once('-') {
+            Some((c, p)) => (c, !p.is_empty()),
+            None => (s.split('+').next().unwrap_or(s), false),
+        };
+        let parts: Vec<u64> = core
+            .split('.')
+            .map(|x| {
+                x.chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect::<String>()
+                    .parse()
+                    .unwrap_or(0)
+            })
+            .collect();
+        (parts, pre)
+    };
+    let (pa, pre_a) = parse(a);
+    let (pb, pre_b) = parse(b);
+    for i in 0..pa.len().max(pb.len()) {
+        let ord = pa
+            .get(i)
+            .copied()
+            .unwrap_or(0)
+            .cmp(&pb.get(i).copied().unwrap_or(0));
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    match (pre_a, pre_b) {
+        (true, false) => Ordering::Less,
+        (false, true) => Ordering::Greater,
+        _ => Ordering::Equal,
+    }
+}
+
+fn release_from_json(v: &serde_json::Value) -> Option<LatestRelease> {
+    let tag = v.get("tag_name")?.as_str()?.to_string();
+    Some(LatestRelease {
         url: v
             .get("html_url")
             .and_then(|x| x.as_str())
@@ -388,6 +436,34 @@ pub async fn fetch_latest_release() -> BoxResult<LatestRelease> {
             .unwrap_or_default(),
         tag,
     })
+}
+
+fn select_latest_release(list: &serde_json::Value) -> Option<LatestRelease> {
+    let arr = list.as_array()?;
+    let mut best: Option<LatestRelease> = None;
+    for item in arr {
+        if item.get("draft").and_then(|d| d.as_bool()).unwrap_or(false) {
+            continue;
+        }
+        if item
+            .get("prerelease")
+            .and_then(|d| d.as_bool())
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let Some(rel) = release_from_json(item) else {
+            continue;
+        };
+        let replace = match &best {
+            None => true,
+            Some(b) => cmp_release_tag(&rel.tag, &b.tag) == std::cmp::Ordering::Greater,
+        };
+        if replace {
+            best = Some(rel);
+        }
+    }
+    best
 }
 
 /// Separate client for release-asset downloads: the shared 30s total
@@ -520,7 +596,7 @@ pub async fn send_req(node_addr: &str, req: &ClientReq) -> BoxResult<RelayResp> 
         return send_req_http(node_addr, req).await;
     }
     let mut stream = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
+        std::time::Duration::from_secs(5),
         TcpStream::connect(node_addr),
     )
     .await
@@ -766,7 +842,60 @@ pub fn save_hubs_file(path: &str, hubs: &[HubConfig]) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::http_relay_url;
+    use super::{cmp_release_tag, http_relay_url, select_latest_release};
+    use std::cmp::Ordering;
+
+    fn rel(tag: &str, draft: bool, prerelease: bool) -> serde_json::Value {
+        serde_json::json!({
+            "tag_name": tag,
+            "draft": draft,
+            "prerelease": prerelease,
+            "html_url": format!("https://github.com/TriponOSS/roat/releases/tag/{tag}"),
+            "name": format!("roat {tag}"),
+            "assets": [{
+                "name": "roat_0.6.5_amd64.AppImage",
+                "browser_download_url": "https://github.com/TriponOSS/roat/releases/download/v0.6.5/roat_0.6.5_amd64.AppImage",
+                "size": 42,
+                "digest": "sha256:9155bcfa4e4791ea21d54fb410b88297f9bcf6cde884ad230839a72c6bfaea80"
+            }]
+        })
+    }
+
+    #[test]
+    fn select_latest_picks_highest_published_and_skips_drafts() {
+        // The pre-fix bug: v0.6.x releases sat as drafts, GitHub's /latest
+        // ignored them, and the updater compared against v0.5.2.
+        let list = serde_json::json!([
+            rel("v0.5.2", false, false),
+            rel("v0.6.5", true, false),
+            rel("v0.6.4", false, false),
+            rel("v0.9.9", false, true),
+        ]);
+        let picked = select_latest_release(&list).expect("a published release exists");
+        assert_eq!(picked.tag, "v0.6.4");
+        assert_eq!(picked.assets.len(), 1);
+        assert_eq!(picked.assets[0].size, 42);
+    }
+
+    #[test]
+    fn select_latest_orders_by_version_not_list_position() {
+        let list = serde_json::json!([
+            rel("v0.6.0", false, false),
+            rel("v0.6.5", false, false),
+            rel("v0.6.4", false, false),
+        ]);
+        assert_eq!(select_latest_release(&list).expect("picked").tag, "v0.6.5");
+        assert!(select_latest_release(&serde_json::json!([])).is_none());
+        assert!(select_latest_release(&serde_json::json!([rel("v1.0.0", true, false)])).is_none());
+    }
+
+    #[test]
+    fn release_tag_compare_handles_v_prefix_and_prerelease() {
+        assert_eq!(cmp_release_tag("v0.6.5", "0.6.4"), Ordering::Greater);
+        assert_eq!(cmp_release_tag("0.6.5", "v0.6.5"), Ordering::Equal);
+        assert_eq!(cmp_release_tag("v0.6.5-beta1", "v0.6.5"), Ordering::Less);
+        assert_eq!(cmp_release_tag("v0.10.0", "v0.9.9"), Ordering::Greater);
+    }
 
     #[test]
     fn http_relay_url_appends_relay_to_bare_origin() {

@@ -6,7 +6,7 @@ members = ["crates/xsro-rs", "crates/roat-core", "node"]
 edition = "2021"
 license = "MIT"
 rust-version = "1.87"
-version = "0.1.0"
+version = "0.2.0"
 
 [profile.release]
 lto = "thin"
