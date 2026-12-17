@@ -12,6 +12,23 @@ Nodes store sealed mailboxes. Hubs list live nodes. Neither can read your messag
 
 </div>
 
+> ## This repository is retired
+>
+> The relay node and hub now live in **[`TriponOSS/roat`](https://github.com/TriponOSS/roat)**, in [`node/`](https://github.com/TriponOSS/roat/tree/main/node). The full history of this repository is preserved there (imported with `git subtree`), so every commit, tag and issue reference still resolves.
+>
+> | Here | There |
+> |---|---|
+> | `src/` (`Cargo.toml`, binary `roat`) | [`node/`](https://github.com/TriponOSS/roat/tree/main/node) |
+> | `Dockerfile`, `docker-compose.yml` | `node/Dockerfile`, `node/docker-compose.yml` (build context: repository root) |
+> | `deploy/` | `node/deploy/` |
+> | `scripts/` | `node/scripts/` |
+> | `HOSTING.md` | `node/HOSTING.md` and [`docs/self-hosting/`](https://github.com/TriponOSS/roat/tree/main/docs/self-hosting) |
+> | `crates/` | root [`crates/`](https://github.com/TriponOSS/roat/tree/main/crates) (one copy, shared with the desktop app) |
+>
+> Relay releases continue from the monorepo as `node-v*` tags: [releases](https://github.com/TriponOSS/roat/releases). The last release cut here (`v0.1.0`) is kept there as the tag `node-v0.1.0`.
+>
+> Please open issues and pull requests against [`TriponOSS/roat`](https://github.com/TriponOSS/roat/issues). Nothing below this notice is maintained; it is kept as a record of the pre-merge layout.
+
 ---
 
 ## Two modes, one binary
